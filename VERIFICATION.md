@@ -11,11 +11,11 @@ this file covers proofs.
 
 | | |
 | --- | --- |
-| Verified crate | `waft-verified` (`verified/`): 934 items verified, 0 errors, with Verus's `--no-cheating` check on the crate |
+| Verified crate | `waft-verified` (`verified/`): 939 items verified, 0 errors, with Verus's `--no-cheating` check on the crate |
 | Trusted items in that crate | None: no `assume`, `admit`, `external_body`, `assume_specification`, `uninterp` or `verus::trusted`. The proofs still rely on 17 traits production implements, one unverified `vstd` function and `vstd`'s specifications of the standard library; see [Trust boundary](#trust-boundary). |
-| Kernel size | 4,992 executable lines, with 9,320 specification and 8,987 proof lines (Verus `line_count`) |
+| Kernel size | 5,011 executable lines, with 9,376 specification and 9,131 proof lines (Verus `line_count`) |
 | Production use | Ten areas of `src/` hand their main decisions to the kernels: paths, context and CLI policy, configuration, validation and reports, the Git backend, the rule engine, planning, execution and the index lock, file checks, and publication. What stays in production is listed under [Outside the verified boundary](#outside-the-verified-boundary). |
-| Production code | 6,757 non-test, non-comment, non-blank lines in `src/` on `main` before this work, 7,293 now. The growth is glue: conversions between production and kernel types, the trait implementations, and the drivers that perform the effects the kernels request. |
+| Production code | 6,757 non-test, non-comment, non-blank lines in `src/` on `main` before this work, 7,397 now. The growth is glue: conversions between production and kernel types, the trait implementations, and the drivers that perform the effects the kernels request. |
 | Behavior | Identical to `main` across 2,321 end-to-end CLI invocation pairs; one reachable panic is now an existing error, and a later security fix changed exclusion verdicts on both ([details](#behavior-and-cost)) |
 | Cost | Release binary +1.7%; nine more crates to compile (`waft-verified`, `vstd` and seven Verus support crates); the Verus check takes about half a minute |
 
@@ -133,14 +133,14 @@ and executable lines, and the [Trust boundary](#trust-boundary) lists them.
 | [Repository-relative paths](#repository-relative-paths) | `src/path.rs` | Lexical `.` and `..` normalization; whether a path is outside, at, or inside the repository root; forbidden characters; Windows verbatim prefixes | 326 / 498 / 187 |
 | [Repository context, CLI policy and walk boundaries](#repository-context-cli-policy-and-walk-boundaries) | `src/context.rs`, `src/cli.rs`, `src/walk.rs` | Main-worktree selection; source and destination resolution and which error is reported; user-config source precedence; worktree path mapping; repository boundaries during walks; `.git` file parsing | 566 / 565 / 371 |
 | [Configuration policy](#configuration-policy) | `src/config.rs` | Setting names and values; layer precedence and profiles; TOML validation and its first error; `WAFT_*` parsing; project-config discovery boundary; user-config location | 1,046 / 1,400 / 578 |
-| [Validation, lint and list/info reports](#validation-lint-and-listinfo-reports) | `src/validate.rs`, `src/subcommands/` | Validation gate and severities; rule-file symlink handling; lint findings; `list` and `info` action labels | 666 / 457 / 432 |
+| [Validation, lint and list/info reports](#validation-lint-and-listinfo-reports) | `src/validate.rs`, `src/subcommands/` | Validation gate and severities; rule-file symlink handling; lint findings; `list` and `info` action labels | 704 / 602 / 455 (+1) |
 | [Git backend](#git-backend) | `src/git.rs` | Tracked-path lookup; parsing of Git output; backend and case-folding policy; index cache step; rule-file existence | 1,310 / 1,493 / 659 |
-| [Rule engine](#rule-engine) | `src/worktreeinclude.rs`, `src/worktreeinclude_engine.rs`, `src/policy_filter.rs`, `src/subcommands/mod.rs` | Rule-file precedence and verdicts; rule-line grammar; exclusion verdicts; which rules apply; empty-selection diagnosis | 925 / 848 / 374 |
+| [Rule engine](#rule-engine) | `src/worktreeinclude.rs`, `src/worktreeinclude_engine.rs`, `src/policy_filter.rs`, `src/subcommands/mod.rs` | Rule-file precedence and verdicts; rule-line grammar; exclusion verdicts; which rules apply; empty-selection diagnosis | 943 / 852 / 378 |
 | [Planner](#planner) | `src/planner.rs`, `src/eligibility_groups.rs`, `src/model.rs` | Per-file plan decisions; destination classification; directory promotion; manifest ordering and deduplication; dry-run accounting and exit status | 929 / 1,006 / 646 |
 | [Executor and Git index lock](#executor-and-git-index-lock) | `src/executor.rs` | Plan loop and counters; output and exit-status policy; index-lock retries; lock cleanup when a signal arrives | 1,368 / 968 / 423 |
 | [File checks: fingerprints, path components, comparison and stability](#file-checks-fingerprints-path-components-comparison-and-stability) | `src/fs.rs` | Content fingerprints; safe path walks; file comparison; stability checks; errno classification; retry and directory-creation steps | 664 / 693 / 311 (+10) |
 | [Publication protocols](#publication-protocols) | `src/fs.rs` (Unix) | No-clobber publication; which names cleanup may remove; exchange and displacement replacement with undo; permission repair; step order | 1,520 / 1,054 / 1,003 (+42) |
-| **Total** | | | **9,320 / 8,987 / 4,992 (+52)** |
+| **Total** | | | **9,376 / 9,131 / 5,011 (+53)** |
 
 A "(+n)" counts lines that hold both proof and executable code.
 
@@ -694,9 +694,9 @@ specification; the `source_kind` label only against a hand-written model.
 - Output text, including `SkipReason::describe` for `copy --dry-run`, which
   runs parallel to the remedy flag without using it: formatting glue.
 
-**Size:** 666 spec / 457 proof / 432 exec lines, 0 trusted. By file:
-`validation.rs` 153/142/142, `lint.rs` 168/245/114, `report_view.rs`
-345/70/176. Proofs also use planner,
+**Size:** 704 spec / 602 proof / 455 exec lines, plus 1 counted as both proof
+and exec, and 0 trusted. By file: `validation.rs` 153/142/142, `lint.rs`
+206/390/137, `report_view.rs` 345/70/176. Proofs also use planner,
 `selection`, `git_policy` and `policy::vocab` items counted with their areas.
 
 ### Git backend
@@ -1102,11 +1102,11 @@ the extras follows Git (see the changelog).
   `note_empty_selection`), `engine_for` dispatch and the
   `TOOLING_V1_PATTERNS` list: formatting, dispatch and data.
 
-**Size:** 940 spec / 887 proof / 370 exec lines, 0 trusted. `line_count`
+**Size:** 943 spec / 852 proof / 378 exec lines, 0 trusted. `line_count`
 does not mark the oracle contracts trusted: it counts their spec functions as
 spec and their method signatures and contract clauses mostly as exec. By
 file: `rules/precedence.rs` 316/354/133, `rules/reference.rs` 209/261/0,
-`rules/lines.rs` 144/119/69, `exclusion.rs` 74/101/28, `selection.rs`
+`rules/lines.rs` 144/119/69, `exclusion.rs` 77/66/36, `selection.rs`
 197/52/140; `rules.rs` holds only documentation and module declarations.
 
 ### Planner

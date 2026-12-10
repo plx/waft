@@ -112,7 +112,7 @@ impl Excluder {
     /// are. `rel` is excluded when, at `rel` or at any parent directory below
     /// the source root, the built-in matcher or the extras matcher decides
     /// with a non-negated pattern. The walk and the decision are the verified
-    /// `exclusion::path_excluded` kernel; [`ExclusionLevels`] supplies the
+    /// `exclusion::path_excluded` kernel; `ExclusionLevels` supplies the
     /// matchers' answers.
     pub fn excludes(&self, rel: &RepoRelPath, is_dir: bool) -> bool {
         let mut levels = ExclusionLevels::new(self, Path::new(rel.as_str()), is_dir);
