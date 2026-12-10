@@ -4,6 +4,38 @@ All notable changes to waft will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Security
+
+- Stop negated extra excludes from re-including paths the built-in exclusion
+  set guards. The built-in set and the extras shared one matcher in which a
+  path's own `!pattern` was consulted before its excluded parent directory, so
+  `--extra-exclude '!*'`, or `extra = ["!*"]` in a repository-committed
+  `.waft.toml`, re-included everything `tooling-v1` withholds (`.claude/`,
+  `.conductor/`, `.git/`, ...) even when `--builtin-exclude-set tooling-v1` was
+  given on the command line. The built-in set is now its own matcher, which no
+  extra can negate.
+
+### Changed
+
+- Extra excludes follow Git's exclude semantics. A negated extra overrides
+  earlier extras matching the same file or directory, but no longer
+  re-includes a path below an excluded directory: `logs/` followed by
+  `!logs/keep.md` now keeps nothing under `logs/` (write `logs/*` instead). A
+  negation from a lower-precedence layer, such as a project `.waft.toml`, can
+  therefore no longer re-include a file under a directory excluded by
+  `WAFT_EXTRA_EXCLUDE` or `--extra-exclude`.
+- Exclusion patterns are no longer matched against the source worktree root
+  itself, as in Git. Patterns that match only the root, such as `/`, `*/` or
+  `**/`, previously excluded every file at the top of the worktree; `*/` and
+  `**/` now exclude only files inside directories, and `/` excludes nothing.
+- Library API: `policy_filter::build_excluder` and `build_excluder_with_case`
+  return an `Excluder` (separate built-in and extra matchers) instead of a
+  single `ignore::gitignore::Gitignore`, and no longer take a source root.
+  Patterns match the repository-relative candidate path for any `source_root`
+  passed to `filter_paths`, including a relative one.
+
 ## [0.1.0](https://github.com/plx/waft/releases/tag/v0.1.0) - 2026-09-07
 
 First supported release, from commit

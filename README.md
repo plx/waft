@@ -238,7 +238,7 @@ default, since the two backends are what enforce waft's safety checks.
 | `--worktreeinclude-semantics <claude-2026-04\|git\|wt-0.39>` | Matcher semantics version |
 | `--worktreeinclude-symlink-policy <follow\|ignore\|error>` | How to handle symlinked rule files |
 | `--builtin-exclude-set <none\|tooling-v1>` | Curated tool-state exclusion set |
-| `--extra-exclude <GLOB>` | Repeatable additional excludes |
+| `--extra-exclude <GLOB>` | Repeatable additional excludes in `.gitignore` syntax (see [Exclusions](#exclusions)) |
 | `--replace-extra-excludes` | Drop inherited `extra-exclude` values |
 | `--config <PATH>` | Use this file instead of the default user config |
 | `--isolated` | Use only defaults, source project config, and CLI policy flags |
@@ -254,6 +254,35 @@ profile = "git"
 [exclude]
 extra = ["*.bak"]
 ```
+
+### Exclusions
+
+Exclusions drop selected files before Git confirms their status. Two sources
+contribute, and a file is excluded when either one excludes the file or any
+directory above it:
+
+- **Built-in set.** `--builtin-exclude-set tooling-v1` (also selected by the
+  `wt` profile) excludes `.conductor/`, `.claude/`, `.worktrees/`, `.git/`,
+  `.jj/`, `.hg/`, `.svn/`, `.bzr/`, `.pijul/`, `.sl/`, `.entire/` and `.pi/` at
+  any depth.
+- **Extra excludes.** `exclude.extra`, `WAFT_EXTRA_EXCLUDE` and
+  `--extra-exclude` take `.gitignore` patterns, matched against each path
+  relative to the source worktree root.
+
+A negated extra exclude (`!pattern`) follows Git's rules and reaches only other
+extra excludes:
+
+- The last extra exclude that matches a file or directory decides for it, so
+  `*.log` followed by `!keep.log` keeps `keep.log`.
+- Nothing inside an excluded directory can be re-included. `logs/` followed by
+  `!logs/keep.md` keeps nothing under `logs/`; write `logs/*` and
+  `!logs/keep.md` instead.
+- **A negation never re-includes a path the built-in set excludes.** With
+  `tooling-v1` active, even `!*` copies nothing under `.claude/`. Turn the
+  set off with `--builtin-exclude-set none` instead.
+- Extra excludes append in precedence order, so a negation cannot override a
+  pattern from a later layer: a committed `.waft.toml` cannot negate a
+  `WAFT_EXTRA_EXCLUDE` or `--extra-exclude` pattern.
 
 ## Safety guarantees
 

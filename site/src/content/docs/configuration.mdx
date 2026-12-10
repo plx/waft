@@ -45,6 +45,26 @@ environment variables. Built-in defaults, source-project configuration, CLI
 overrides, and Git backend selection still apply.
 It conflicts with `--config`.
 
+## Exclusions
+
+`exclude.extra`, `WAFT_EXTRA_EXCLUDE`, and `--extra-exclude` take `.gitignore`
+patterns relative to the main worktree root. A file is excluded when an extra
+exclusion or the built-in set excludes the file or any directory above it.
+
+A negated extra exclusion (`!pattern`) follows Git:
+
+- The last extra exclusion that matches a file or directory decides for it.
+  `*.log` followed by `!keep.log` keeps `keep.log`.
+- A file inside an excluded directory stays excluded. To keep `logs/keep.md`,
+  exclude `logs/*`, not `logs/`, then add `!logs/keep.md`.
+- **A negation never re-includes a path the built-in set excludes.** With
+  `tooling-v1` active, even `!*` copies nothing under `.claude/`. Pass
+  `--builtin-exclude-set none` to turn the set off.
+
+Extra exclusions append in precedence order, so a negation cannot override a
+pattern from a later layer. A committed `.waft.toml` cannot negate a
+`WAFT_EXTRA_EXCLUDE` or `--extra-exclude` pattern.
+
 ## CLI overrides
 
 | Option                                                       | Description                                               |
