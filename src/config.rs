@@ -17,6 +17,7 @@
 //! managed, reproducible invocation.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -529,9 +530,16 @@ pub fn parse_toml(source: &str, content: &str) -> Result<ConfigLayer> {
 #[allow(dead_code)]
 const ENV_SOURCE: &str = "environment";
 
+/// Prefix of the environment variables waft reads (case-sensitive).
+const ENV_PREFIX: &str = "WAFT_";
+
 /// Build a [`ConfigLayer`] from `WAFT_*` environment variables.
+///
+/// Reads the environment with [`std::env::vars_os`], which unlike
+/// [`std::env::vars`] does not panic on a variable that is not valid
+/// Unicode; see [`layer_from_env_os_iter`].
 pub fn layer_from_env() -> Result<ConfigLayer> {
-    layer_from_env_iter(std::env::vars())
+    layer_from_env_os_iter(std::env::vars_os())
 }
 
 /// Variant that reads from an explicit iterator of `(key, value)` pairs;
@@ -540,9 +548,27 @@ pub fn layer_from_env_iter<I>(vars: I) -> Result<ConfigLayer>
 where
     I: IntoIterator<Item = (String, String)>,
 {
+    layer_from_env_os_iter(vars.into_iter().map(|(k, v)| (k.into(), v.into())))
+}
+
+/// Variant over `(key, value)` pairs as the operating system stores them.
+///
+/// A variable whose name does not start with `WAFT_` is skipped before
+/// anything is decoded, so variables that have nothing to do with waft are
+/// ignored whatever their encoding. A `WAFT_*` variable whose name or value
+/// is not valid Unicode is a configuration error, like an unparsable value,
+/// whether or not waft recognizes the name. The last occurrence of a
+/// variable wins, and the first error stops the scan.
+pub fn layer_from_env_os_iter<I>(vars: I) -> Result<ConfigLayer>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
     let mut layer = ConfigLayer::default();
 
     for (k, v) in vars {
+        let Some((k, v)) = decode_waft_var(k, v)? else {
+            continue;
+        };
         match k.as_str() {
             "WAFT_COMPAT_PROFILE" => {
                 layer.profile = Some(CompatProfile::parse(&v).map_err(|e| Error::Config {
@@ -603,6 +629,22 @@ where
     }
 
     Ok(layer)
+}
+
+/// Decode an environment variable in the `WAFT_` namespace.
+///
+/// Returns `Ok(None)`, without decoding, for a name outside the namespace.
+fn decode_waft_var(key: OsString, value: OsString) -> Result<Option<(String, String)>> {
+    if !key.as_encoded_bytes().starts_with(ENV_PREFIX.as_bytes()) {
+        return Ok(None);
+    }
+    let key = key.into_string().map_err(|key| Error::Config {
+        message: format!("{ENV_SOURCE} ({key:?}): variable name is not valid Unicode"),
+    })?;
+    let value = value.into_string().map_err(|value| Error::Config {
+        message: format!("{ENV_SOURCE} ({key}): value {value:?} is not valid Unicode"),
+    })?;
+    Ok(Some((key, value)))
 }
 
 fn parse_env_bool(s: &str) -> std::result::Result<bool, String> {

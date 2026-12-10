@@ -186,6 +186,84 @@ fn isolated_ignores_user_and_policy_environment_but_keeps_cli_overrides() {
         .stdout(predicate::str::contains("from-env").not());
 }
 
+/// A repository with a linked worktree, as `waft list` runs from a hook.
+#[cfg(unix)]
+fn make_linked_worktree() -> (TempDir, TempDir, PathBuf) {
+    let repo = make_cli_repo("git");
+    let linked_parent = TempDir::new().unwrap();
+    let linked = linked_parent.path().join("linked");
+    git(
+        repo.path(),
+        &["worktree", "add", linked.to_str().unwrap(), "-b", "linked"],
+    );
+    (repo, linked_parent, linked)
+}
+
+#[cfg(unix)]
+fn non_unicode(bytes: &[u8]) -> &std::ffi::OsStr {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(bytes)
+}
+
+#[cfg(unix)]
+#[test]
+fn unrelated_non_unicode_environment_is_ignored() {
+    let (_repo, _linked_parent, linked) = make_linked_worktree();
+
+    support::waft()
+        .current_dir(&linked)
+        .env("JUNK", non_unicode(b"\xff"))
+        .env(non_unicode(b"JU\xffNK"), "x")
+        .arg("list")
+        .assert()
+        .success();
+
+    // The policy layer is still read around the unrelated variables.
+    support::waft()
+        .current_dir(&linked)
+        .env("JUNK", non_unicode(b"\xff"))
+        .env("WAFT_COMPAT_PROFILE", "wt")
+        .args(["info", "-v", "README.md"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("profile: wt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_waft_variable_is_a_config_error() {
+    let (_repo, _linked_parent, linked) = make_linked_worktree();
+
+    support::waft()
+        .current_dir(&linked)
+        .env("WAFT_CONFIG_PATH", non_unicode(b"\xff"))
+        .arg("list")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            r#"config: environment (WAFT_CONFIG_PATH): value "\xFF" is not valid Unicode"#,
+        ))
+        .stderr(predicate::str::contains("panicked").not());
+
+    support::waft()
+        .current_dir(&linked)
+        .env(non_unicode(b"WAFT_\xff"), "1")
+        .arg("list")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            r#"config: environment ("WAFT_\xFF"): variable name is not valid Unicode"#,
+        ));
+
+    // `--isolated` reads neither `WAFT_CONFIG_PATH` nor the policy layer.
+    support::waft()
+        .current_dir(&linked)
+        .env("WAFT_CONFIG_PATH", non_unicode(b"\xff"))
+        .args(["--isolated", "list"])
+        .assert()
+        .success();
+}
+
 #[test]
 fn registered_gitlink_config_cannot_override_source_policy() {
     let repo = make_cli_repo("git");

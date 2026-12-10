@@ -210,6 +210,10 @@ Profile and individual knobs are resolved from a layered config in this order
 4. Environment variables (`WAFT_*`)
 5. CLI flags
 
+Layer 4 reads only variables whose names start with `WAFT_`; others are
+ignored whatever their encoding. A `WAFT_*` name or value that is not valid
+Unicode is a configuration error.
+
 Project configs must be regular files. Symlinked configs fail closed, and
 discovery does not cross nested-repository or registered-submodule boundaries.
 
