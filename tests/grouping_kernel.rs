@@ -1,10 +1,11 @@
-//! The eligibility-grouping kernel's remaining-file subtraction and byte
-//! comparator, checked against the standard library.
+//! Differential tests between production's remaining-file subtraction and
+//! its verified reference.
 //!
-//! `groups::uncovered` merges when both lists are strictly increasing and
-//! looks each eligible path up otherwise; either way its answer must be
-//! `BTreeSet::difference`'s, in eligible order. `groups::cmp_bytes` skips
-//! common prefixes in slice comparisons and must agree with `[u8]::cmp`.
+//! Production computes the eligible paths that no reported directory covers
+//! with `BTreeSet::difference`. `groups::uncovered` is the Verus-verified
+//! reference for that answer. These tests check that the two agree, in
+//! eligible order, on edge cases and generated inputs. They also check the
+//! reference's byte comparator, `groups::cmp_bytes`, against `[u8]::cmp`.
 
 use std::collections::BTreeSet;
 
@@ -105,9 +106,7 @@ fn highly_unequal_sizes() {
 
 #[test]
 fn long_common_prefixes() {
-    // A 512-byte shared prefix, plus paths that are prefixes of one another
-    // and paths that differ at every offset around the comparator's chunk
-    // boundaries.
+    // A 512-byte shared prefix, plus paths that are prefixes of one another.
     let prefix = "generated/dependency/cache/package/component/".repeat(12)[..512].to_string();
     let eligible = set((0..3_000).map(|i| format!("{prefix}file-{i:08}.env")));
     let covered = set(eligible

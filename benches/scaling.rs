@@ -15,14 +15,12 @@ use waft::fs::{CopyFileRequest, FileSystem};
 use waft::git::{GitBackend, GitGix, IgnoreCheckRecord, WorktreeRecord};
 use waft::model::{RepoContext, ValidationReport};
 use waft::path::RepoRelPath;
-use waft_verified::groups;
 
 const SMALL_SIZES: &[usize] = &[128, 512, 2_048];
 const RULE_SIZES: &[usize] = &[16, 64, 256, 1_024];
 const DEPTH_SIZES: &[usize] = &[4, 16, 64, 128];
 const VALIDATION_SIZES: &[usize] = &[64, 256, 1_024];
 const PLANNER_SIZES: &[usize] = &[128, 512, 2_048, 8_192];
-const UNCOVERED_SIZES: &[usize] = &[1_024, 4_096, 16_384, 65_536];
 const LONG_PREFIX_TREE_SIZES: &[usize] = &[1_024, 4_096, 16_384];
 
 fn criterion_config() -> Criterion {
@@ -736,36 +734,6 @@ fn long_prefix_dir() -> String {
         .join("/")
 }
 
-/// The remaining-file subtraction alone, on the shape a promoted directory
-/// produces: two sorted lists of about the same size whose paths share a
-/// 512-byte prefix. Linear scaling here means the kernel merges the lists
-/// rather than searching one per element of the other.
-fn bench_uncovered_long_prefix(c: &mut Criterion) {
-    let prefix = long_prefix_dir();
-    let mut group = c.benchmark_group("eligibility_uncovered_long_prefix");
-    for &size in UNCOVERED_SIZES {
-        let eligible: Vec<String> = (0..size)
-            .map(|i| format!("{prefix}/file-{i:08}.env"))
-            .collect();
-        let covered: Vec<String> = eligible
-            .iter()
-            .filter(|path| !path.ends_with("000.env"))
-            .cloned()
-            .collect();
-        group.throughput(Throughput::Elements(size as u64));
-        group.bench_with_input(
-            BenchmarkId::from_parameter(size),
-            &(eligible, covered),
-            |b, (eligible, covered)| {
-                let eligible: Vec<&[u8]> = eligible.iter().map(|p| p.as_bytes()).collect();
-                let covered: Vec<&[u8]> = covered.iter().map(|p| p.as_bytes()).collect();
-                b.iter(|| groups::uncovered(black_box(&eligible), black_box(&covered)));
-            },
-        );
-    }
-    group.finish();
-}
-
 struct LongPrefixTreeFixture {
     _tmp: TempDir,
     root: PathBuf,
@@ -793,7 +761,10 @@ impl LongPrefixTreeFixture {
 }
 
 /// Complete grouping over real files under a 512-byte prefix, where the
-/// whole directory is promoted and every eligible path is covered.
+/// whole directory is promoted and every eligible path is covered, so the
+/// covered and eligible sets are the same size. Linear scaling here means
+/// the remaining-file subtraction merges the sets rather than searching one
+/// per element of the other.
 fn bench_grouping_long_prefix_tree(c: &mut Criterion) {
     let fixtures: Vec<(usize, LongPrefixTreeFixture)> = LONG_PREFIX_TREE_SIZES
         .iter()
@@ -831,7 +802,6 @@ criterion_group! {
         bench_validation,
         bench_planner,
         bench_checked_manifest_execution,
-        bench_uncovered_long_prefix,
         bench_grouping_long_prefix_tree
 }
 criterion_main!(benches);

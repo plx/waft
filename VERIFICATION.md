@@ -1061,7 +1061,11 @@ kernel's own failure decision.
 - `groups::sort_unique` in `plan_with_overwrite_support` and in
   `EligibilityGroups::from_files`, which only tests and benchmarks call.
   `groups::dir_copyable` in `WalkContext::walk_dir`.
-  `groups::{outermost, uncovered}` in `eligibility_groups::compute`.
+  `groups::outermost` in `eligibility_groups::compute`.
+- `groups::uncovered` is the [verified reference](#tested-against-a-verified-reference)
+  for `compute`'s remaining files. Production computes them with
+  `BTreeSet::difference`; `debug_check_remaining` compares that with the
+  reference in every debug build, so on every test run.
 - `tally::{tally, shows_entry, dry_run_summary}` in `render_dry_run`.
   `tally::planning_failures` in `planner::planning_failures`, which decides
   the dry run's exit status.
@@ -1116,17 +1120,10 @@ kernel's own failure decision.
   (`theorem_outermost_antichain`, `theorem_outermost_disjoint`,
   `theorem_outermost_covers`). If every covered path is eligible, the
   eligible paths are exactly the covered ones plus the flagged ones, with no
-  overlap (`theorem_partition`). *Lemmas over those postconditions.*
-- Running time is not specified, but `uncovered`'s cost is bounded by
-  construction. It checks whether both lists are strictly increasing, one
-  comparison per adjacent pair, and if so merges them. The merge loop's
-  proved termination measure, `eligible.len() + covered.len()`, bounds its
-  iterations, and each makes at most one comparison. Production's lists come
-  from `BTreeSet<RepoRelPath>` iteration, which is byte order, so they take
-  the merge; were they not sorted, only speed would change. `cmp_bytes`, proved
-  equal to byte-lexicographic order (`lex_cmp`), skips a common prefix with
-  slice equality rather than a byte loop. *Termination measure and
-  postcondition.*
+  overlap (`theorem_partition`). *Lemmas over those postconditions.* These
+  facts about `uncovered` describe production's remaining files only through
+  the differential tests described under
+  [Tested against a verified reference](#tested-against-a-verified-reference).
 - `tally` counts each entry exactly once, under its kind. `planning_failures`
   is `None` iff nothing failed, and otherwise `(failures, failures + copies of
   all three kinds)`. `shows_entry` shows every entry without `--quiet` and
@@ -1176,6 +1173,12 @@ kernel's own failure decision.
   final `sort_by`. This could move into a kernel. Until it does, the claim
   that promotion neither adds nor drops a planned file depends on this glue
   and on `compute`'s.
+- `compute`'s remaining-file subtraction, `BTreeSet::difference`: tested
+  against `groups::uncovered`, not proved. The `uncovered` reference looks up
+  each path separately, O(E log C) comparisons; the set difference is a
+  linear merge. Called directly, the reference made the subtraction about
+  50 times slower than the set difference for 100,000 paths sharing a
+  512-byte prefix (#73).
 - The source walk, its recursion, and `compute`'s zipping of the kernel flags:
   I/O and collection glue. The `groups` docs argue that a directory's
   copyability reflects its whole subtree, but nothing proves it; a proof
@@ -1671,6 +1674,35 @@ proof and exec, and 0 trusted. By file: `replace` 532/415/482, `repair`
 280/124/213, `trace` 188/133/50, `model` 158/208/3, `noreplace` 152/111/90,
 `removal` 141/32/115, `ordering` 69/31/50; `publish.rs` is documentation.
 
+## Tested against a verified reference
+
+Some kernels are proved but not called on production's fast path. Production
+computes the same answer with simpler or faster code, usually a single
+standard-library call, and tests check that it agrees with the verified
+kernel. This is used where calling the kernel directly costs far more than
+the code it replaced (an asymptotic regression or a large constant factor),
+and making the kernel fast would mean proving performance-only algorithms.
+For these call sites the guarantee is weaker: the kernel's specification is
+proved, and production agrees with it on everything tested, not on every
+input.
+
+Each such call site must have:
+
+- a verified reference kernel whose postcondition fixes the answer, as for
+  any other kernel;
+- production code that is a direct standard-library operation, or short and
+  obviously equivalent;
+- a debug-build check (`cfg!(debug_assertions)`) comparing production's answer
+  with the reference on every call, so the whole test suite cross-checks it;
+- differential tests on the edge cases the reference's specification names,
+  plus property tests over generated inputs;
+- an entry in its area section's "Verified decisions" and "Still unverified"
+  lists, and a row in the table below.
+
+| Reference kernel | Production code | Tests | Why not called directly |
+| --- | --- | --- | --- |
+| `groups::uncovered` | `BTreeSet::difference` in `eligibility_groups::compute` | `debug_check_remaining`; `tests/grouping_kernel.rs` (edge cases and proptests against set difference); `eligibility_groups` tests over long-prefix and random real trees | Per-path lookup is O(E log C) with a byte-loop comparator, against a linear `memcmp` merge (#73) |
+
 ## Trust boundary
 
 `--no-cheating` and the zero "Trusted" count show that `waft-verified` has no
@@ -1947,4 +1979,10 @@ privately, following [SECURITY.md](SECURITY.md).
   `waft_verified`, implements one of its traits, or converts values to or from
   its types, keep the [Trust boundary](#trust-boundary) and the area section
   accurate.
+- **Performance.** When calling a kernel directly would regress performance
+  badly, and making the kernel fast would mean proving performance-only
+  algorithms, keep the kernel as a verified reference and follow
+  [Tested against a verified reference](#tested-against-a-verified-reference)
+  instead. Prefer making the kernel fast when that is cheap, for example by
+  using an operation `vstd` already specifies, such as slice equality.
 - Run `just check-verus` before pushing; CI runs it too.
