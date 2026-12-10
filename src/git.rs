@@ -11,6 +11,7 @@
 //! Backend parity tests in `tests/backend_parity.rs` pin both implementations
 //! to the same observable behavior.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,6 +19,9 @@ use std::sync::{Arc, Mutex};
 
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
+use waft_verified::policy::vocab;
+use waft_verified::tracked::{self, FileId, FoldOracle, IdentityOracle, TrackedLookup};
+use waft_verified::{git_parse, git_policy, selection};
 
 use crate::config::{SymlinkPolicy, WorktreeincludeSemantics};
 use crate::error::{Error, Result};
@@ -173,44 +177,65 @@ enum GitBackendKind {
 /// Valid `WAFT_GIT_BACKEND` values, in the order they are reported to users.
 const GIT_BACKEND_VALUES: &str = "\"gix\", \"cli\"";
 
-/// Parse a `WAFT_GIT_BACKEND` value.
+/// Parse a set `WAFT_GIT_BACKEND` value; see [`select_git_backend`].
+#[cfg(test)]
+fn parse_git_backend_kind(value: &str) -> Result<GitBackendKind> {
+    select_git_backend(&Ok(value.to_string()))
+}
+
+/// Decide the backend from the state of `WAFT_GIT_BACKEND`.
 ///
 /// Surrounding whitespace is trimmed and the name is matched
 /// ASCII-case-insensitively, so `cli`, `CLI`, and `" cli "` all select the
 /// subprocess backend. Anything else is rejected: silently falling back to
 /// the default backend on a typo would change which implementation enforces
 /// waft's tracked-path and boundary checks without telling anyone.
-fn parse_git_backend_kind(value: &str) -> Result<GitBackendKind> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "gix" => Ok(GitBackendKind::Gix),
-        "cli" => Ok(GitBackendKind::Cli),
-        other => Err(Error::Config {
+///
+/// The decision is the verified [`git_policy::select_backend`]: unset selects
+/// gix, a value selects gix or cli exactly when its trimmed ASCII lowercase
+/// is that name, and anything else (including a non-Unicode value) is an
+/// error. This glue only trims the value and formats the errors.
+fn select_git_backend(
+    variable: &std::result::Result<String, std::env::VarError>,
+) -> Result<GitBackendKind> {
+    let (setting, trimmed, raw) = match variable {
+        Ok(value) => (git_policy::BackendSetting::Set, value.trim(), None),
+        Err(std::env::VarError::NotPresent) => (git_policy::BackendSetting::Unset, "", None),
+        Err(std::env::VarError::NotUnicode(raw)) => {
+            (git_policy::BackendSetting::NotUnicode, "", Some(raw))
+        }
+    };
+    match git_policy::select_backend(setting, trimmed.as_bytes()) {
+        Ok(git_policy::BackendKind::Gix) => Ok(GitBackendKind::Gix),
+        Ok(git_policy::BackendKind::Cli) => Ok(GitBackendKind::Cli),
+        Err(git_policy::BackendError::Unknown) => Err(Error::Config {
             message: format!(
-                "WAFT_GIT_BACKEND=\"{other}\" is not a known Git backend; \
-                 valid values are {GIT_BACKEND_VALUES}"
+                "WAFT_GIT_BACKEND=\"{}\" is not a known Git backend; \
+                 valid values are {GIT_BACKEND_VALUES}",
+                trimmed.to_ascii_lowercase()
             ),
         }),
+        Err(git_policy::BackendError::NotUnicode) => {
+            // The kernel reports this only for the `NotUnicode` setting,
+            // which always carries the raw value.
+            let raw = raw.map_or_else(String::new, |raw| format!("{raw:?}"));
+            Err(Error::Config {
+                message: format!(
+                    "WAFT_GIT_BACKEND={raw} is not valid Unicode; \
+                     valid values are {GIT_BACKEND_VALUES}"
+                ),
+            })
+        }
     }
 }
 
 /// Create the configured Git backend.
 ///
 /// Uses the in-process `gix` backend when `WAFT_GIT_BACKEND` is unset. See
-/// [`parse_git_backend_kind`] for the accepted values; an unrecognized value
+/// [`select_git_backend`] for the accepted values; an unrecognized value
 /// is a hard error.
 pub fn default_git_backend() -> Result<Box<dyn GitBackend>> {
-    let kind = match std::env::var("WAFT_GIT_BACKEND") {
-        Ok(value) => parse_git_backend_kind(&value)?,
-        Err(std::env::VarError::NotPresent) => GitBackendKind::Gix,
-        Err(std::env::VarError::NotUnicode(value)) => {
-            return Err(Error::Config {
-                message: format!(
-                    "WAFT_GIT_BACKEND={value:?} is not valid Unicode; \
-                     valid values are {GIT_BACKEND_VALUES}"
-                ),
-            });
-        }
-    };
+    let kind = select_git_backend(&std::env::var("WAFT_GIT_BACKEND"))?;
     Ok(match kind {
         GitBackendKind::Gix => Box::new(GitGix::new()) as Box<dyn GitBackend>,
         GitBackendKind::Cli => Box::new(GitCli::new()),
@@ -277,10 +302,8 @@ impl GitCli {
                 &["config", "--bool", "--get", "core.ignoreCase"],
             )
             .ok()
-            .and_then(|bytes| match String::from_utf8_lossy(&bytes).trim() {
-                "true" => Some(true),
-                "false" => Some(false),
-                _ => None,
+            .and_then(|bytes| {
+                git_policy::parse_bool_output(String::from_utf8_lossy(&bytes).trim().as_bytes())
             });
         Ok(case_folding_applies(configured))
     }
@@ -376,7 +399,7 @@ impl GitGix {
                     source_root.display()
                 ),
             })?;
-            RepoIndexState::from_gix_index(&index, ignore_case)
+            RepoIndexState::from_gix_index(&repo, &index, ignore_case)
         })
     }
 
@@ -451,7 +474,7 @@ fn cli_discovery_error(path: &Path, error: Error) -> Error {
     let Error::Git { message } = &error else {
         return error;
     };
-    if !message.to_lowercase().contains("not a git repository") {
+    if !git_policy::mentions_missing_repository(message.to_lowercase().as_bytes()) {
         return error;
     }
     Error::NotAGitRepository {
@@ -492,26 +515,100 @@ fn path_buf_from_git_bytes(bytes: &[u8], context: &str) -> Result<PathBuf> {
     }
 }
 
-fn trim_git_line_ending(mut bytes: &[u8]) -> &[u8] {
-    if let Some(trimmed) = bytes.strip_suffix(b"\n") {
-        bytes = trimmed;
-    }
-    if let Some(trimmed) = bytes.strip_suffix(b"\r") {
-        bytes = trimmed;
-    }
-    bytes
+/// Drop one trailing LF, then one trailing CR (verified in
+/// [`git_parse::line_without_ending`]).
+fn trim_git_line_ending(bytes: &[u8]) -> &[u8] {
+    &bytes[..git_parse::line_without_ending(bytes)]
 }
 
-fn gitlinks_from_gix_index(index: &gix::index::State) -> Result<HashSet<String>> {
-    index
-        .entries()
-        .iter()
-        .filter(|entry| entry.mode == gix::index::entry::Mode::COMMIT)
-        .map(|entry| {
-            RepoRelPath::from_git_bytes(entry.path(index).as_ref())
-                .map(|path| path.as_str().to_string())
-        })
-        .collect()
+/// The bytes a kernel span covers. Every span the parsers return is proved
+/// to lie inside the output it was parsed from.
+fn span_bytes(output: &[u8], span: git_parse::Span) -> &[u8] {
+    &output[span.start..span.end]
+}
+
+/// One name a gix index tracks, after sparse directory entries are expanded.
+#[derive(Debug)]
+struct GixTrackedEntry<'index> {
+    path: Cow<'index, [u8]>,
+    /// A registered submodule (mode 160000).
+    is_gitlink: bool,
+}
+
+/// Every name the index tracks, in index order, as `git ls-files -s` lists
+/// them.
+///
+/// A sparse index (`git sparse-checkout set --cone --sparse-index`) stores
+/// each directory outside the sparse-checkout cone as one `040000` entry
+/// naming a tree, instead of one entry per file. Each file in that tree is
+/// still tracked; Git only skips it in the worktree, and a user can recreate
+/// it there. Reading the directory entry as a single name would let waft
+/// select such a file, or replace it in a destination. `git ls-files`
+/// expands these entries before listing, so the CLI backend never sees them;
+/// this expands them from the object database the same way, in tree order,
+/// which is index order.
+///
+/// An unreadable tree is an error rather than an empty directory: waft fails
+/// closed instead of guessing which names are tracked.
+fn gix_tracked_entries<'index>(
+    repo: &gix::Repository,
+    index: &'index gix::index::State,
+) -> Result<Vec<GixTrackedEntry<'index>>> {
+    let mut entries = Vec::with_capacity(index.entries().len());
+    for entry in index.entries() {
+        let path: &[u8] = entry.path(index).as_ref();
+        if entry.mode.is_sparse() {
+            expand_sparse_directory(repo, path, entry.id, &mut entries)?;
+        } else {
+            entries.push(GixTrackedEntry {
+                path: Cow::Borrowed(path),
+                is_gitlink: entry.mode == gix::index::entry::Mode::COMMIT,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+/// Append every non-directory entry of the sparse directory `directory`'s
+/// tree, with its full repository path.
+fn expand_sparse_directory(
+    repo: &gix::Repository,
+    directory: &[u8],
+    tree_id: gix::ObjectId,
+    entries: &mut Vec<GixTrackedEntry<'_>>,
+) -> Result<()> {
+    let expansion_error = |error: gix::Error| Error::Git {
+        message: format!(
+            "gix failed to expand sparse directory entry {} (tree {tree_id}): {error}",
+            String::from_utf8_lossy(directory)
+        ),
+    };
+    let mut recorder = gix::traverse::tree::Recorder::default();
+    repo.find_tree(tree_id)
+        .map_err(expansion_error)?
+        .traverse()
+        .depthfirst(&mut recorder)
+        .map_err(expansion_error)?;
+
+    // Git writes sparse directory names with a trailing slash; tolerate a
+    // writer that omits it rather than fusing the names together.
+    let mut prefix = directory.to_vec();
+    if !prefix.ends_with(b"/") {
+        prefix.push(b'/');
+    }
+    for record in recorder.records {
+        if record.mode.is_tree() {
+            continue;
+        }
+        let mut path = Vec::with_capacity(prefix.len() + record.filepath.len());
+        path.extend_from_slice(&prefix);
+        path.extend_from_slice(&record.filepath);
+        entries.push(GixTrackedEntry {
+            path: Cow::Owned(path),
+            is_gitlink: record.mode.is_commit(),
+        });
+    }
+    Ok(())
 }
 
 impl GitBackend for GitCli {
@@ -618,10 +715,8 @@ impl GitBackend for GitCli {
         )?;
 
         let mut result = Vec::new();
-        for entry in output.split(|&b| b == 0) {
-            if !entry.is_empty() {
-                result.push(RepoRelPath::from_git_bytes(entry)?);
-            }
+        for span in git_parse::parse_nul_list(&output) {
+            result.push(RepoRelPath::from_git_bytes(span_bytes(&output, span))?);
         }
         Ok(result)
     }
@@ -653,7 +748,7 @@ impl GitBackend for GitCli {
         match output {
             Ok(bytes) => {
                 let s = String::from_utf8_lossy(&bytes);
-                Ok(s.trim() == "true")
+                Ok(git_policy::parse_bool_output(s.trim().as_bytes()) == Some(true))
             }
             Err(_) => {
                 // Config key not set defaults to false
@@ -1022,7 +1117,8 @@ impl GitBackend for GitGix {
 /// boundary questions from a single index read.
 #[derive(Debug)]
 struct RepoIndexState {
-    /// Tracked-name lookup built from every index entry.
+    /// Tracked-name lookup built from every index entry, with a sparse
+    /// index's directory entries expanded to the files they stand for.
     tracked: TrackedPathLookup,
     /// Registered submodule paths (mode 160000 gitlinks).
     gitlinks: HashSet<String>,
@@ -1042,19 +1138,15 @@ impl RepoIndexState {
     /// supplies both the tracked names and the gitlink entries. Only gitlink
     /// paths are converted to [`RepoRelPath`]; tracked names stay raw bytes so
     /// an unrelated non-UTF-8 index entry cannot fail the whole lookup.
+    ///
+    /// Record splitting is the verified [`git_parse::parse_ls_files_stage`]
+    /// (which skips records without a TAB, as this always has).
     fn from_ls_files_stage_output(output: &[u8], ignore_case: bool) -> Result<Self> {
         let mut tracked_paths: Vec<&[u8]> = Vec::new();
         let mut gitlinks = HashSet::new();
-        for record in output.split(|&b| b == 0) {
-            if record.is_empty() {
-                continue;
-            }
-            let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
-                continue;
-            };
-            let (metadata, path) = record.split_at(tab);
-            let path = &path[1..];
-            if metadata.starts_with(b"160000 ") {
+        for entry in git_parse::parse_ls_files_stage(output) {
+            let path = span_bytes(output, entry.path);
+            if entry.is_gitlink {
                 gitlinks.insert(RepoRelPath::from_git_bytes(path)?.as_str().to_string());
             }
             tracked_paths.push(path);
@@ -1066,40 +1158,82 @@ impl RepoIndexState {
         })
     }
 
-    fn from_gix_index(index: &gix::index::State, ignore_case: bool) -> Result<Self> {
+    /// Build from a gix index, with sparse directory entries expanded from
+    /// `repo`'s object database (see [`gix_tracked_entries`]) so the names
+    /// match what [`Self::from_ls_files_stage_output`] receives from
+    /// `git ls-files -s`.
+    fn from_gix_index(
+        repo: &gix::Repository,
+        index: &gix::index::State,
+        ignore_case: bool,
+    ) -> Result<Self> {
+        let entries = gix_tracked_entries(repo, index)?;
+        let mut gitlinks = HashSet::new();
+        for entry in entries.iter().filter(|entry| entry.is_gitlink) {
+            gitlinks.insert(
+                RepoRelPath::from_git_bytes(&entry.path)?
+                    .as_str()
+                    .to_string(),
+            );
+        }
         Ok(Self {
             tracked: TrackedPathLookup::new(
-                index
-                    .entries()
-                    .iter()
-                    .map(|entry| entry.path(index).as_ref()),
+                entries.iter().map(|entry| entry.path.as_ref()),
                 ignore_case,
             ),
-            gitlinks: gitlinks_from_gix_index(index)?,
+            gitlinks,
             ignore_case,
         })
     }
 }
 
-/// Identifying stat data for a Git index file.
+/// Identifying stat data for a Git index file, as the kernel's plain-data
+/// [`git_policy::IndexStamp`].
 ///
 /// Git publishes a new index by renaming `index.lock` over `index`, so any
 /// committed change to trackedness gives the index a new inode; size and
-/// modification time catch the remaining unusual writers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct IndexFingerprint {
-    identity: Option<FilesystemIdentity>,
-    size: u64,
-    modified: Option<std::time::SystemTime>,
+/// modification time catch the remaining unusual writers. The encoding is
+/// injective, so two stamps are equal exactly when the identity, size and
+/// modification time are.
+fn index_fingerprint(index_path: &Path) -> Option<git_policy::IndexStamp> {
+    let metadata = std::fs::symlink_metadata(index_path).ok()?;
+    let identity = filesystem_identity(index_path).map(file_id);
+    Some(index_stamp(
+        identity,
+        metadata.len(),
+        metadata.modified().ok(),
+    ))
 }
 
-fn index_fingerprint(index_path: &Path) -> Option<IndexFingerprint> {
-    let metadata = std::fs::symlink_metadata(index_path).ok()?;
-    Some(IndexFingerprint {
-        identity: filesystem_identity(index_path),
-        size: metadata.len(),
-        modified: metadata.modified().ok(),
-    })
+/// Encode index stat data as an [`git_policy::IndexStamp`].
+fn index_stamp(
+    identity: Option<FileId>,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+) -> git_policy::IndexStamp {
+    let (has_identity, dev, ino) = match identity {
+        Some(FileId { dev, ino }) => (true, dev, ino),
+        None => (false, 0, 0),
+    };
+    // `duration_since` is exact in both directions, so (before epoch,
+    // distance) identifies the time uniquely.
+    let (has_mtime, mtime_before_epoch, distance) = match modified {
+        Some(time) => match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => (true, false, after),
+            Err(before) => (true, true, before.duration()),
+        },
+        None => (false, false, std::time::Duration::ZERO),
+    };
+    git_policy::IndexStamp {
+        has_identity,
+        dev,
+        ino,
+        size,
+        has_mtime,
+        mtime_before_epoch,
+        mtime_secs: distance.as_secs(),
+        mtime_nanos: distance.subsec_nanos(),
+    }
 }
 
 /// Per-backend memo of index-derived repository state.
@@ -1123,7 +1257,7 @@ fn index_fingerprint(index_path: &Path) -> Option<IndexFingerprint> {
 struct RepoStateCache {
     index_paths: Mutex<HashMap<PathBuf, PathBuf>>,
     case_folding: Mutex<HashMap<PathBuf, bool>>,
-    states: Mutex<HashMap<PathBuf, (IndexFingerprint, Arc<RepoIndexState>)>>,
+    states: Mutex<HashMap<PathBuf, (git_policy::IndexStamp, Arc<RepoIndexState>)>>,
 }
 
 impl RepoStateCache {
@@ -1160,29 +1294,67 @@ impl RepoStateCache {
 
     /// Return the cached state when the index file is still the one the state
     /// was built from, otherwise build a fresh state and cache that.
+    ///
+    /// The whole step is the verified [`git_policy::index_state`]; this only
+    /// supplies its effects ([`IndexStateEffects`]). The kernel stats the
+    /// index first and serves the cached state only when it was stored under
+    /// exactly that stamp. Otherwise it builds, and caches the build only when
+    /// a second `stat`, taken after the build and only when the first one
+    /// succeeded, sees the same stamp; otherwise the snapshot cannot be
+    /// attributed to either stamp. `git_policy` proves that over any sequence
+    /// of calls a served snapshot was built while the index carried exactly
+    /// the stamp observed at the start of the serving call.
     fn index_state(
         &self,
         source_root: &Path,
         index_path: &Path,
-        build: impl FnOnce() -> Result<RepoIndexState>,
+        build: impl FnMut() -> Result<RepoIndexState>,
     ) -> Result<Arc<RepoIndexState>> {
-        let before = index_fingerprint(index_path);
-        if let Some(before) = before
-            && let Some((fingerprint, state)) = lock(&self.states).get(source_root)
-            && *fingerprint == before
-        {
-            return Ok(Arc::clone(state));
-        }
+        git_policy::index_state(&mut IndexStateEffects {
+            states: &self.states,
+            source_root,
+            index_path,
+            build,
+        })
+    }
+}
 
-        let state = Arc::new(build()?);
-        // Only cache when the index did not change while it was being read;
-        // otherwise the snapshot cannot be attributed to either fingerprint.
-        if let Some(before) = before
-            && index_fingerprint(index_path) == Some(before)
-        {
-            lock(&self.states).insert(source_root.to_path_buf(), (before, Arc::clone(&state)));
-        }
-        Ok(state)
+/// The effects of one [`RepoStateCache::index_state`] call, for the verified
+/// [`git_policy::index_state`] step.
+///
+/// Trusted glue: `observe_index` stats the index when called, `look_up` and
+/// `store` read and replace this repository's slot under the states lock, and
+/// `build` reads a fresh snapshot.
+struct IndexStateEffects<'a, B> {
+    states: &'a Mutex<HashMap<PathBuf, (git_policy::IndexStamp, Arc<RepoIndexState>)>>,
+    source_root: &'a Path,
+    index_path: &'a Path,
+    build: B,
+}
+
+impl<B> git_policy::IndexCacheIo<Arc<RepoIndexState>, Error> for IndexStateEffects<'_, B>
+where
+    B: FnMut() -> Result<RepoIndexState>,
+{
+    fn observe_index(&mut self) -> Option<git_policy::IndexStamp> {
+        index_fingerprint(self.index_path)
+    }
+
+    fn look_up(&mut self) -> Option<(git_policy::IndexStamp, Arc<RepoIndexState>)> {
+        lock(self.states)
+            .get(self.source_root)
+            .map(|(stamp, state)| (*stamp, Arc::clone(state)))
+    }
+
+    fn build(&mut self) -> Result<Arc<RepoIndexState>> {
+        (self.build)().map(Arc::new)
+    }
+
+    fn store(&mut self, stamp: git_policy::IndexStamp, snapshot: &Arc<RepoIndexState>) {
+        lock(self.states).insert(
+            self.source_root.to_path_buf(),
+            (stamp, Arc::clone(snapshot)),
+        );
     }
 }
 
@@ -1202,13 +1374,18 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Pure filesystem walk; the only Git-specific inputs are the gitlinks set and
 /// the checkout's case sensitivity. Under `SymlinkPolicy::Ignore`, symlinked
 /// rule files do not count toward existence (consistent with their being
-/// treated as absent during selection).
+/// treated as absent during selection). The verified
+/// [`git_policy::rule_file_counts`] decides each entry through selection's
+/// own consult gate, so existence and consultation cannot disagree.
 fn walk_for_first_worktreeinclude(
     source_root: &Path,
     gitlinks: &HashSet<String>,
     ignore_case: bool,
     symlink_policy: SymlinkPolicy,
 ) -> bool {
+    // The kernel takes the configuration's own vocabulary enum, the same one
+    // selection and validation decide over.
+    let policy = vocab::SymlinkPolicy::from(symlink_policy);
     for entry in walkdir::WalkDir::new(source_root)
         .into_iter()
         .filter_entry(|e| !is_nested_git_boundary(e, source_root, gitlinks, ignore_case))
@@ -1217,20 +1394,13 @@ fn walk_for_first_worktreeinclude(
             Ok(e) => e,
             Err(_) => continue,
         };
-        if entry.file_type().is_dir() {
-            continue;
+        let kind = crate::walk::entry_kind(entry.file_type());
+        // Directories are never rule files, so their names are not compared.
+        let name_matches = kind != selection::EntryKind::Dir
+            && crate::walk::special_filename_matches(entry.file_name(), ".worktreeinclude");
+        if git_policy::rule_file_counts(kind, name_matches, policy) {
+            return true;
         }
-        if !crate::walk::special_filename_matches(entry.file_name(), ".worktreeinclude") {
-            continue;
-        }
-        if entry.file_type().is_symlink() {
-            if symlink_policy == SymlinkPolicy::Ignore {
-                continue;
-            }
-        } else if !entry.file_type().is_file() {
-            continue;
-        }
-        return true;
     }
     false
 }
@@ -1359,15 +1529,19 @@ impl<'a> RepoPathAliasProbe<'a> {
 
     /// Whether the filesystem resolves the probed path and `canonical` to the
     /// same entry, the probed path being the non-exact spelling of the two.
+    ///
+    /// Decided by the verified [`tracked::alias_resolves_to`], which never
+    /// reports a path as an alias of itself and stats `canonical` only when
+    /// the probed path resolved and the spellings differ.
     pub(crate) fn resolves_to(&self, canonical: &RepoRelPath) -> bool {
-        let Some(identity) = self.identity else {
-            return false;
-        };
-        if canonical == self.alias {
-            return false;
-        }
-        repo_path_filesystem_identity(self.source_root, canonical.as_str().as_bytes())
-            == Some(identity)
+        tracked::alias_resolves_to(
+            &mut FilesystemIdentityProbe {
+                source_root: self.source_root,
+            },
+            self.identity.map(file_id),
+            self.alias.as_str().as_bytes(),
+            canonical.as_str().as_bytes(),
+        )
     }
 }
 
@@ -1391,17 +1565,33 @@ fn repo_path_has_exact_spelling(source_root: &Path, path: &RepoRelPath) -> bool 
 
 /// Compare repository paths using exact bytes first, then conservative
 /// normalized Unicode folding when Git is configured case-insensitively.
+///
+/// Decided by the verified [`tracked::paths_equivalent`], which folds only
+/// when the bytes differ and the checkout folds case.
 fn repo_path_bytes_equal(left: &[u8], right: &[u8], ignore_case: bool) -> bool {
-    left == right || (ignore_case && case_folded_repo_path(left) == case_folded_repo_path(right))
+    tracked::paths_equivalent(&UnicodeCaseFolding, left, right, ignore_case)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum CaseFoldedRepoPath {
-    Utf8(String),
-    NonUtf8(Vec<u8>),
+/// The case fold the tracked-path kernel applies to index entries and
+/// queries alike (the kernel's trusted [`FoldOracle`]).
+///
+/// It must stay a deterministic function of the path bytes: the kernel's
+/// guarantees assume one fold for both sides of every comparison.
+#[derive(Debug, Clone, Copy, Default)]
+struct UnicodeCaseFolding;
+
+impl FoldOracle for UnicodeCaseFolding {
+    fn fold_key(&self, path: &[u8]) -> Vec<u8> {
+        case_folded_repo_path(path)
+    }
 }
 
-fn case_folded_repo_path(path: &[u8]) -> CaseFoldedRepoPath {
+/// The fold key of a repository path.
+///
+/// UTF-8 and non-UTF-8 paths get keys with different tag bytes, so they can
+/// never fold onto each other (proved in
+/// `tracked::theorem_fold_key_kinds_never_collide`).
+fn case_folded_repo_path(path: &[u8]) -> Vec<u8> {
     match std::str::from_utf8(path) {
         Ok(path) => {
             // Unicode's stable caseless matching transform is
@@ -1411,15 +1601,38 @@ fn case_folded_repo_path(path: &[u8]) -> CaseFoldedRepoPath {
             // distinct code points.
             let decomposed = path.nfd().collect::<String>();
             let folded = decomposed.as_str().case_fold().collect::<String>();
-            CaseFoldedRepoPath::Utf8(folded.nfd().collect())
+            let normalized = folded.nfd().collect::<String>();
+            tracked::utf8_fold_key(normalized.as_bytes())
         }
-        Err(_) => CaseFoldedRepoPath::NonUtf8(
-            path.iter()
-                .copied()
-                .map(|byte| byte.to_ascii_lowercase())
-                .collect(),
-        ),
+        Err(_) => tracked::non_utf8_fold_key(path),
     }
+}
+
+/// The kernel's trusted [`IdentityOracle`]: filesystem identity of
+/// repository paths under one root.
+struct FilesystemIdentityProbe<'a> {
+    source_root: &'a Path,
+}
+
+impl IdentityOracle for FilesystemIdentityProbe<'_> {
+    fn query_identity(&mut self, path: &[u8]) -> Option<FileId> {
+        repo_path_filesystem_identity(self.source_root, path).map(file_id)
+    }
+}
+
+/// Convert this platform's filesystem identity to the kernel's plain data.
+#[cfg(any(unix, windows))]
+fn file_id((dev, ino): FilesystemIdentity) -> FileId {
+    FileId { dev, ino }
+}
+
+/// Convert this platform's filesystem identity to the kernel's plain data.
+///
+/// Platforms without identities never produce one; a unit identity would
+/// compare equal to every other, as `()` does.
+#[cfg(not(any(unix, windows)))]
+fn file_id((): FilesystemIdentity) -> FileId {
+    FileId { dev: 0, ino: 0 }
 }
 
 /// Decide whether differently-cased spellings name the same repository path.
@@ -1435,82 +1648,79 @@ fn case_folded_repo_path(path: &[u8]) -> CaseFoldedRepoPath {
 /// Only when the key is absent — a repository whose config Git did not write —
 /// does the platform's usual filesystem behavior decide, so a hand-assembled
 /// macOS or Windows checkout still gets the conservative answer.
+///
+/// Decided by the verified [`git_policy::case_folding_applies`].
 pub(crate) fn case_folding_applies(configured: Option<bool>) -> bool {
-    configured.unwrap_or(cfg!(any(target_os = "macos", windows)))
+    git_policy::case_folding_applies(configured, cfg!(any(target_os = "macos", windows)))
 }
 
-/// Precomputed tracked-name lookup.
+/// Precomputed tracked-name lookup: production glue around the verified
+/// [`TrackedLookup`] kernel.
 ///
 /// Every query is a hash lookup against the index names, plus — only when a
 /// query collides with a tracked name under Unicode case folding — a
-/// filesystem-identity check against the 0-1 colliding index entries. Work per
-/// query is therefore bounded by the size of that one folded-name bucket,
-/// never by the size of the index.
-#[derive(Debug)]
+/// filesystem-identity check against the colliding index entries. The kernel
+/// keeps one hash bucket per index entry, so the expected work per query is
+/// one bucket's worth, not the size of the index; that bound is expected, not
+/// proved (see [`bucket_seed`]).
+///
+/// The kernel proves the answer equals a naive scan of the index: an exact
+/// spelling is always tracked; otherwise a folded collision is tracked when
+/// the checkout folds case, and on a case-sensitive checkout only when the
+/// filesystem resolves the query and a colliding entry to the same object.
+/// For both [`TrackedPathLookup::select`] and [`TrackedPathLookup::contains`]
+/// it also proves which paths get `stat`ed, in which order: per query, in
+/// query order, the query and then its colliding index entries, only on a
+/// case-sensitive checkout and only when needed.
 struct TrackedPathLookup {
-    exact: HashSet<Vec<u8>>,
-    folded: HashMap<CaseFoldedRepoPath, Vec<Vec<u8>>>,
-    /// Whether a folded-name collision alone proves trackedness, i.e. whether
-    /// the checkout folds case; see [`case_folding_applies`].
-    protect_folded_names: bool,
+    inner: TrackedLookup<UnicodeCaseFolding>,
+}
+
+impl std::fmt::Debug for TrackedPathLookup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrackedPathLookup").finish_non_exhaustive()
+    }
 }
 
 impl TrackedPathLookup {
+    /// `ignore_case` is whether a folded-name collision alone proves
+    /// trackedness, i.e. whether the checkout folds case; see
+    /// [`case_folding_applies`].
     fn new<'a>(paths: impl IntoIterator<Item = &'a [u8]>, ignore_case: bool) -> Self {
-        let mut exact = HashSet::new();
-        let mut folded: HashMap<CaseFoldedRepoPath, Vec<Vec<u8>>> = HashMap::new();
-
-        for path in paths {
-            exact.insert(path.to_vec());
-            folded
-                .entry(case_folded_repo_path(path))
-                .or_default()
-                .push(path.to_vec());
-        }
-
+        let entries = paths.into_iter().map(<[u8]>::to_vec).collect();
         Self {
-            exact,
-            folded,
-            protect_folded_names: ignore_case,
+            inner: TrackedLookup::new(UnicodeCaseFolding, entries, ignore_case, bucket_seed()),
         }
     }
 
     /// Return the subset of `paths` that the index tracks, in the caller's
     /// spelling.
     fn select(&self, source_root: &Path, paths: &[RepoRelPath]) -> HashSet<RepoRelPath> {
-        paths
-            .iter()
-            .filter(|path| self.contains(source_root, path.as_str().as_bytes()))
-            .cloned()
+        let queries: Vec<&[u8]> = paths.iter().map(|path| path.as_str().as_bytes()).collect();
+        self.inner
+            .select(&mut FilesystemIdentityProbe { source_root }, &queries)
+            .into_iter()
+            .map(|position| paths[position].clone())
             .collect()
     }
 
     fn contains(&self, source_root: &Path, query: &[u8]) -> bool {
-        if self.exact.contains(query) {
-            return true;
-        }
-
-        // No tracked name folds onto this query, so no spelling of it can be
-        // the tracked one. This is the overwhelmingly common answer and costs
-        // one hash lookup.
-        let Some(bucket) = self.folded.get(&case_folded_repo_path(query)) else {
-            return false;
-        };
-
-        if self.protect_folded_names {
-            return true;
-        }
-
-        // Git says this checkout is case-sensitive, so a differently-cased
-        // spelling is a different file unless the filesystem disagrees.
-        // Confirm against the colliding index entries only.
-        let Some(query_identity) = repo_path_filesystem_identity(source_root, query) else {
-            return false;
-        };
-        bucket
-            .iter()
-            .any(|path| repo_path_filesystem_identity(source_root, path) == Some(query_identity))
+        self.inner
+            .contains(&mut FilesystemIdentityProbe { source_root }, query)
     }
+}
+
+/// A per-process random seed for the lookup's hash buckets.
+///
+/// The seed only spreads keys across buckets (no answer depends on it; the
+/// kernel proves that). Randomizing it makes it harder to pile index names
+/// into one bucket, but it is weaker than `std`'s `HashMap` defense: the
+/// kernel hashes with seeded FNV-1a and a murmur finalizer, not a keyed PRF
+/// such as SipHash, so crafted names in an untrusted repository may still
+/// collide whatever the seed. Such collisions cost time, never correctness.
+fn bucket_seed() -> u64 {
+    use std::hash::BuildHasher;
+    std::collections::hash_map::RandomState::new().hash_one(0u8)
 }
 
 fn repo_path_filesystem_identity(source_root: &Path, path: &[u8]) -> Option<FilesystemIdentity> {
@@ -1612,53 +1822,17 @@ fn is_nested_git_boundary(
 /// `branch`, `bare`, `detached`) are attributes of the current record.
 /// An empty field (from the double-NUL record separator) finalizes the record.
 /// The first record is always the main worktree.
+///
+/// The record grammar is decided by the verified
+/// [`git_parse::parse_worktree_list`]; this converts each path.
 fn parse_worktree_list(output: &[u8]) -> Result<Vec<WorktreeRecord>> {
-    let mut worktrees = Vec::new();
-
-    let mut current_path: Option<PathBuf> = None;
-    let mut current_is_bare = false;
-
-    for field in output.split(|byte| *byte == 0) {
-        if field.is_empty() {
-            // Empty field = record separator. Finalize current record if any.
-            if let Some(path) = current_path.take() {
-                let is_main = worktrees.is_empty();
-                worktrees.push(WorktreeRecord {
-                    path,
-                    is_main,
-                    is_bare: current_is_bare,
-                });
-                current_is_bare = false;
-            }
-            continue;
-        }
-
-        if let Some(path_bytes) = field.strip_prefix(b"worktree ") {
-            // A new record starts. Finalize any pending record first (handles
-            // streams that lack the trailing double-NUL).
-            if let Some(path) = current_path.take() {
-                let is_main = worktrees.is_empty();
-                worktrees.push(WorktreeRecord {
-                    path,
-                    is_main,
-                    is_bare: current_is_bare,
-                });
-                current_is_bare = false;
-            }
-            current_path = Some(path_buf_from_git_bytes(path_bytes, "worktree path")?);
-        } else if field == b"bare" {
-            current_is_bare = true;
-        }
-        // Other fields (HEAD, branch, detached) are ignored for now.
-    }
-
-    // Finalize any trailing record (e.g., if output lacks trailing NUL).
-    if let Some(path) = current_path.take() {
-        let is_main = worktrees.is_empty();
+    let entries = git_parse::parse_worktree_list(output);
+    let mut worktrees = Vec::with_capacity(entries.len());
+    for entry in entries {
         worktrees.push(WorktreeRecord {
-            path,
-            is_main,
-            is_bare: current_is_bare,
+            path: path_buf_from_git_bytes(span_bytes(output, entry.path), "worktree path")?,
+            is_main: entry.is_main,
+            is_bare: entry.is_bare,
         });
     }
 
@@ -1676,42 +1850,27 @@ fn parse_worktree_list(output: &[u8]) -> Result<Vec<WorktreeRecord>> {
 /// With `-z`, the output uses NUL as field separator. Each record has four
 /// fields: source, linenum, pattern, pathname. For non-matching paths
 /// (enabled by `-n`), source, linenum, and pattern are empty.
+///
+/// Record grouping, the match/ignored decision, and the line number (read as
+/// `str::parse::<usize>` would, else 0) come from the verified
+/// [`git_parse::parse_check_ignore`]; this converts the text fields.
 fn parse_check_ignore_output(output: &[u8]) -> Result<Vec<IgnoreCheckRecord>> {
-    if output.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut records = Vec::new();
-    let fields: Vec<&[u8]> = output.split(|&b| b == 0).collect();
-
-    // Each record is 4 fields: source, linenum, pattern, pathname
-    let mut i = 0;
-    while i + 3 < fields.len() {
-        let source = String::from_utf8_lossy(fields[i]).to_string();
-        let linenum_str = String::from_utf8_lossy(fields[i + 1]).to_string();
-        let pattern = String::from_utf8_lossy(fields[i + 2]).to_string();
-        let path = RepoRelPath::from_git_bytes(fields[i + 3])?;
-
-        let match_info = if source.is_empty() && linenum_str.is_empty() {
-            None
-        } else {
-            let line = linenum_str.parse::<usize>().unwrap_or(0);
-            Some(IgnoreMatchInfo {
-                source_file: PathBuf::from(source),
-                line,
-                pattern,
-            })
-        };
-
-        let ignored = match_info
-            .as_ref()
-            .is_some_and(|info| !info.pattern.starts_with('!'));
+    let entries = git_parse::parse_check_ignore(output);
+    let mut records = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let path = RepoRelPath::from_git_bytes(span_bytes(output, entry.path))?;
+        let match_info = entry.has_match.then(|| IgnoreMatchInfo {
+            source_file: PathBuf::from(
+                String::from_utf8_lossy(span_bytes(output, entry.source)).into_owned(),
+            ),
+            line: entry.line,
+            pattern: String::from_utf8_lossy(span_bytes(output, entry.pattern)).into_owned(),
+        });
         records.push(IgnoreCheckRecord {
             path,
-            ignored,
+            ignored: entry.ignored,
             match_info,
         });
-        i += 4;
     }
 
     Ok(records)
@@ -1898,6 +2057,48 @@ mod tests {
 
         cache.index_state(temp.path(), &index, build).unwrap();
         assert_eq!(builds.get(), 2, "a replaced index must be re-read");
+    }
+
+    #[test]
+    fn index_state_built_while_the_index_changes_is_not_cached() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let index = temp.path().join("index");
+        std::fs::write(&index, b"first").unwrap();
+
+        let cache = RepoStateCache::default();
+        let builds = std::cell::Cell::new(0);
+        // Git publishes a new index (rename over the old one) while this
+        // build is reading it.
+        let racing_build = || {
+            builds.set(builds.get() + 1);
+            let replacement = temp.path().join("index.lock");
+            std::fs::write(&replacement, b"second and longer").unwrap();
+            std::fs::rename(&replacement, &index).unwrap();
+            RepoIndexState::from_ls_files_stage_output(b"100644 a 0\tsecret.env\x00", false)
+        };
+        cache
+            .index_state(temp.path(), &index, racing_build)
+            .unwrap();
+        assert!(
+            lock(&cache.states).get(temp.path()).is_none(),
+            "a snapshot read while the index changed belongs to neither stamp"
+        );
+
+        // With the index stable again, the next build is cached under the
+        // stamp the index now carries, and reused.
+        let build = || {
+            builds.set(builds.get() + 1);
+            RepoIndexState::from_ls_files_stage_output(b"100644 a 0\tsecret.env\x00", false)
+        };
+        cache.index_state(temp.path(), &index, build).unwrap();
+        cache.index_state(temp.path(), &index, build).unwrap();
+        assert_eq!(builds.get(), 2);
+        assert_eq!(
+            lock(&cache.states)
+                .get(temp.path())
+                .map(|(stamp, _)| *stamp),
+            index_fingerprint(&index)
+        );
     }
 
     #[test]
@@ -2305,6 +2506,29 @@ mod tests {
         );
     }
 
+    fn git_stdout(dir: &Path, args: &[&str], stdin: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+
+        let mut child = isolated_git_command()
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to spawn git");
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        let output = child.wait_with_output().expect("failed to wait for git");
+        assert!(
+            output.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
     fn init_repo(dir: &Path) {
         run_git(dir, &["init"]);
         run_git(dir, &["config", "user.email", "test@test.com"]);
@@ -2481,5 +2705,651 @@ mod tests {
             names.contains(&"config/dev.env"),
             "expected config/dev.env in candidates, got: {names:?}"
         );
+    }
+
+    // ---- sparse index ----
+
+    fn object_id_from_stdout(stdout: Vec<u8>) -> String {
+        String::from_utf8(stdout).unwrap().trim().to_string()
+    }
+
+    /// `(path, is_gitlink)` for every record of `git ls-files -s -z`, which
+    /// expands a sparse index before listing.
+    fn ls_files_stage_names(root: &Path) -> Vec<(Vec<u8>, bool)> {
+        git_stdout(root, &["ls-files", "-s", "-z", "--full-name"], b"")
+            .split(|&byte| byte == 0)
+            .filter(|record| !record.is_empty())
+            .map(|record| {
+                let tab = record.iter().position(|&byte| byte == b'\t').unwrap();
+                (record[tab + 1..].to_vec(), record.starts_with(b"160000 "))
+            })
+            .collect()
+    }
+
+    /// A sparse index collapses each directory outside the sparse-checkout
+    /// cone into one `040000` entry. Every file under it is still tracked, so
+    /// the gix backend must read the names `git ls-files -s` lists, in the
+    /// same order, or it would select (and could overwrite) tracked files a
+    /// user recreated there.
+    #[test]
+    fn gix_index_names_match_ls_files_on_a_sparse_index() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        init_repo(root);
+
+        // `a.b` < `a/x.txt` < `a0` in index order only if the directory sorts
+        // with its trailing slash, as Git's tree order does.
+        for (path, content) in [
+            ("keep/k.txt", "k\n"),
+            ("excluded-sibling.txt", "s\n"),
+            ("excluded/t.env", "tracked\n"),
+            ("excluded/a.b", "ab\n"),
+            ("excluded/a/x.txt", "x\n"),
+            ("excluded/a0", "a0\n"),
+            ("excluded/deep/run.sh", "#!/bin/sh\n"),
+            ("z-after.txt", "z\n"),
+        ] {
+            write_file(&root.join(path), content);
+        }
+        run_git(root, &["add", "-f", "."]);
+        run_git(
+            root,
+            &["update-index", "--chmod=+x", "excluded/deep/run.sh"],
+        );
+        let link_blob = object_id_from_stdout(git_stdout(
+            root,
+            &["hash-object", "-w", "--stdin"],
+            b"t.env",
+        ));
+        run_git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{link_blob},excluded/link"),
+            ],
+        );
+        run_git(root, &["commit", "-m", "setup"]);
+        run_git(
+            root,
+            &["sparse-checkout", "set", "--cone", "--sparse-index", "keep"],
+        );
+
+        let repo = gix::discover(root).unwrap();
+        let index = repo.index_or_empty().unwrap();
+        assert!(
+            index.is_sparse(),
+            "the fixture must produce a sparse directory entry"
+        );
+
+        let expected = ls_files_stage_names(root);
+        assert!(
+            expected
+                .iter()
+                .any(|(path, _)| path.as_slice() == b"excluded/a/x.txt"),
+            "ls-files must expand the sparse directory: {expected:?}"
+        );
+        let actual: Vec<(Vec<u8>, bool)> = gix_tracked_entries(&repo, &index)
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.path.into_owned(), entry.is_gitlink))
+            .collect();
+        assert_eq!(actual, expected);
+
+        let state = RepoIndexState::from_gix_index(&repo, &index, false).unwrap();
+        assert!(state.tracked.contains(root, b"excluded/t.env"));
+        assert!(state.tracked.contains(root, b"excluded/a/x.txt"));
+        assert!(state.tracked.contains(root, b"excluded/link"));
+        assert!(
+            !state.tracked.contains(root, b"excluded/untracked.env"),
+            "only names in the sparse directory's tree are tracked"
+        );
+        assert!(state.gitlinks.is_empty());
+    }
+
+    /// Git never folds a directory holding a submodule into a sparse entry,
+    /// but a gitlink in an expanded tree is still reported as a submodule
+    /// boundary, as `ls-files` would report it after expanding.
+    #[test]
+    fn sparse_directory_expansion_reports_gitlinks_and_joins_names_with_one_slash() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        init_repo(root);
+
+        let blob =
+            object_id_from_stdout(git_stdout(root, &["hash-object", "-w", "--stdin"], b"x\n"));
+        let nested = object_id_from_stdout(git_stdout(
+            root,
+            &["mktree"],
+            format!("100644 blob {blob}\tx.txt\n").as_bytes(),
+        ));
+        let tree = object_id_from_stdout(git_stdout(
+            root,
+            &["mktree", "--missing"],
+            format!(
+                "100644 blob {blob}\tfile.env\n\
+                 040000 tree {nested}\tnested\n\
+                 160000 commit 1111111111111111111111111111111111111111\tsub\n"
+            )
+            .as_bytes(),
+        ));
+
+        let repo = gix::discover(root).unwrap();
+        let tree_id = gix::ObjectId::from_hex(tree.as_bytes()).unwrap();
+        for directory in [&b"dir/"[..], b"dir"] {
+            let mut entries = Vec::new();
+            expand_sparse_directory(&repo, directory, tree_id, &mut entries).unwrap();
+            let names: Vec<(&[u8], bool)> = entries
+                .iter()
+                .map(|entry| (entry.path.as_ref(), entry.is_gitlink))
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    (&b"dir/file.env"[..], false),
+                    (b"dir/nested/x.txt", false),
+                    (b"dir/sub", true),
+                ]
+            );
+        }
+    }
+
+    /// A sparse directory whose tree cannot be read must not read as empty:
+    /// that would quietly treat every file under it as untracked.
+    #[test]
+    fn sparse_directory_with_an_unreadable_tree_fails_closed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        init_repo(tmp.path());
+        let repo = gix::discover(tmp.path()).unwrap();
+        let missing = gix::ObjectId::from_hex(b"1111111111111111111111111111111111111111").unwrap();
+
+        let mut entries = Vec::new();
+        let error =
+            expand_sparse_directory(&repo, b"excluded/", missing, &mut entries).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("sparse directory entry excluded/"),
+            "{error}"
+        );
+        assert!(entries.is_empty());
+    }
+}
+
+/// Glue checks and differential tests that pin the verified kernels to the
+/// implementations they replaced, which are kept here as reference oracles.
+#[cfg(test)]
+mod kernel_parity_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    // ---- reference implementations (the pre-kernel production code) ----
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    enum LegacyFold {
+        Utf8(String),
+        NonUtf8(Vec<u8>),
+    }
+
+    fn legacy_fold(path: &[u8]) -> LegacyFold {
+        match std::str::from_utf8(path) {
+            Ok(path) => {
+                let decomposed = path.nfd().collect::<String>();
+                let folded = decomposed.as_str().case_fold().collect::<String>();
+                LegacyFold::Utf8(folded.nfd().collect())
+            }
+            Err(_) => LegacyFold::NonUtf8(
+                path.iter()
+                    .copied()
+                    .map(|byte| byte.to_ascii_lowercase())
+                    .collect(),
+            ),
+        }
+    }
+
+    struct LegacyLookup {
+        exact: HashSet<Vec<u8>>,
+        folded: HashMap<LegacyFold, Vec<Vec<u8>>>,
+        protect_folded_names: bool,
+    }
+
+    impl LegacyLookup {
+        fn new(paths: &[Vec<u8>], ignore_case: bool) -> Self {
+            let mut exact = HashSet::new();
+            let mut folded: HashMap<LegacyFold, Vec<Vec<u8>>> = HashMap::new();
+            for path in paths {
+                exact.insert(path.clone());
+                folded
+                    .entry(legacy_fold(path))
+                    .or_default()
+                    .push(path.clone());
+            }
+            Self {
+                exact,
+                folded,
+                protect_folded_names: ignore_case,
+            }
+        }
+
+        fn contains(&self, source_root: &Path, query: &[u8]) -> bool {
+            if self.exact.contains(query) {
+                return true;
+            }
+            let Some(bucket) = self.folded.get(&legacy_fold(query)) else {
+                return false;
+            };
+            if self.protect_folded_names {
+                return true;
+            }
+            let Some(query_identity) = repo_path_filesystem_identity(source_root, query) else {
+                return false;
+            };
+            bucket.iter().any(|path| {
+                repo_path_filesystem_identity(source_root, path) == Some(query_identity)
+            })
+        }
+    }
+
+    fn legacy_ls_files_stage(output: &[u8]) -> Vec<(Vec<u8>, bool)> {
+        let mut entries = Vec::new();
+        for record in output.split(|&b| b == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            let (metadata, path) = record.split_at(tab);
+            entries.push((path[1..].to_vec(), metadata.starts_with(b"160000 ")));
+        }
+        entries
+    }
+
+    fn legacy_worktree_list(output: &[u8]) -> Result<Vec<(PathBuf, bool, bool)>> {
+        let mut worktrees: Vec<(PathBuf, bool, bool)> = Vec::new();
+        let mut current_path: Option<PathBuf> = None;
+        let mut current_is_bare = false;
+        for field in output.split(|byte| *byte == 0) {
+            if field.is_empty() {
+                if let Some(path) = current_path.take() {
+                    let is_main = worktrees.is_empty();
+                    worktrees.push((path, is_main, current_is_bare));
+                    current_is_bare = false;
+                }
+                continue;
+            }
+            if let Some(path_bytes) = field.strip_prefix(b"worktree ") {
+                if let Some(path) = current_path.take() {
+                    let is_main = worktrees.is_empty();
+                    worktrees.push((path, is_main, current_is_bare));
+                    current_is_bare = false;
+                }
+                current_path = Some(path_buf_from_git_bytes(path_bytes, "worktree path")?);
+            } else if field == b"bare" {
+                current_is_bare = true;
+            }
+        }
+        if let Some(path) = current_path.take() {
+            let is_main = worktrees.is_empty();
+            worktrees.push((path, is_main, current_is_bare));
+        }
+        if worktrees.is_empty() {
+            return Err(Error::Git {
+                message: "no worktrees found".to_string(),
+            });
+        }
+        Ok(worktrees)
+    }
+
+    type IgnoreView = (String, bool, Option<(PathBuf, usize, String)>);
+
+    fn legacy_check_ignore(output: &[u8]) -> Result<Vec<IgnoreView>> {
+        if output.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut records = Vec::new();
+        let fields: Vec<&[u8]> = output.split(|&b| b == 0).collect();
+        let mut i = 0;
+        while i + 3 < fields.len() {
+            let source = String::from_utf8_lossy(fields[i]).to_string();
+            let linenum_str = String::from_utf8_lossy(fields[i + 1]).to_string();
+            let pattern = String::from_utf8_lossy(fields[i + 2]).to_string();
+            let path = RepoRelPath::from_git_bytes(fields[i + 3])?;
+            let match_info = if source.is_empty() && linenum_str.is_empty() {
+                None
+            } else {
+                let line = linenum_str.parse::<usize>().unwrap_or(0);
+                Some((PathBuf::from(source), line, pattern))
+            };
+            let ignored = match_info
+                .as_ref()
+                .is_some_and(|(_, _, pattern)| !pattern.starts_with('!'));
+            records.push((path.as_str().to_string(), ignored, match_info));
+            i += 4;
+        }
+        Ok(records)
+    }
+
+    fn legacy_trim_git_line_ending(mut bytes: &[u8]) -> &[u8] {
+        if let Some(trimmed) = bytes.strip_suffix(b"\n") {
+            bytes = trimmed;
+        }
+        if let Some(trimmed) = bytes.strip_suffix(b"\r") {
+            bytes = trimmed;
+        }
+        bytes
+    }
+
+    fn legacy_backend(value: &str) -> Option<GitBackendKind> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "gix" => Some(GitBackendKind::Gix),
+            "cli" => Some(GitBackendKind::Cli),
+            _ => None,
+        }
+    }
+
+    // ---- generators ----
+
+    /// Byte strings assembled from fragments that exercise each grammar's
+    /// separators, keywords, case folding, and invalid UTF-8.
+    fn assembled(fragments: &'static [&'static [u8]], max: usize) -> BoxedStrategy<Vec<u8>> {
+        proptest::collection::vec(proptest::sample::select(fragments), 0..max)
+            .prop_map(|parts| parts.concat())
+            .boxed()
+    }
+
+    const PATH_FRAGMENTS: &[&[u8]] = &[
+        b"a",
+        b"A",
+        b"b",
+        b"/",
+        b".env",
+        "\u{e4}".as_bytes(),
+        "\u{c4}".as_bytes(),
+        "a\u{308}".as_bytes(),
+        "\u{3c3}".as_bytes(),
+        "\u{3c2}".as_bytes(),
+        "\u{3a3}".as_bytes(),
+        "\u{212a}".as_bytes(),
+        b"k",
+        b"\xff",
+        b"\xc3",
+    ];
+
+    const STAGE_FRAGMENTS: &[&[u8]] = &[
+        b"100644 ", b"160000 ", b"16000 ", b"abc ", b"0", b"\t", b"x", b" ", b"\xff", b"\0", b"\0",
+    ];
+
+    const WORKTREE_FRAGMENTS: &[&[u8]] = &[
+        b"worktree ",
+        b"worktree",
+        b"/repo",
+        b" x",
+        b"bare",
+        b"bar",
+        b"HEAD abc",
+        b"detached",
+        b"\xff",
+        b"\0",
+        b"\0",
+        b"\0",
+    ];
+
+    const IGNORE_FRAGMENTS: &[&[u8]] = &[
+        b".gitignore",
+        b"5",
+        b"0",
+        b"+",
+        b"-",
+        b"18446744073709551615",
+        b"18446744073709551616",
+        b"!",
+        b"*.log",
+        b"x",
+        b"\xff",
+        "\u{e9}".as_bytes(),
+        b"\0",
+        b"\0",
+        b"\0",
+    ];
+
+    const LINE_FRAGMENTS: &[&[u8]] = &[b"a", b"\r", b"\n", b"\r\n"];
+
+    // ---- differential properties ----
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn fold_key_equality_matches_the_legacy_fold(
+            a in assembled(PATH_FRAGMENTS, 6),
+            b in assembled(PATH_FRAGMENTS, 6),
+        ) {
+            prop_assert_eq!(
+                case_folded_repo_path(&a) == case_folded_repo_path(&b),
+                legacy_fold(&a) == legacy_fold(&b)
+            );
+            for ignore_case in [false, true] {
+                prop_assert_eq!(
+                    repo_path_bytes_equal(&a, &b, ignore_case),
+                    a == b || (ignore_case && legacy_fold(&a) == legacy_fold(&b))
+                );
+            }
+        }
+
+        #[test]
+        fn tracked_lookup_matches_the_legacy_lookup(
+            entries in proptest::collection::vec(assembled(PATH_FRAGMENTS, 4), 0..8),
+            queries in proptest::collection::vec(assembled(PATH_FRAGMENTS, 4), 0..8),
+        ) {
+            let root = Path::new("/waft-nonexistent-root-for-unit-tests");
+            for ignore_case in [false, true] {
+                let legacy = LegacyLookup::new(&entries, ignore_case);
+                let lookup = TrackedPathLookup::new(entries.iter().map(Vec::as_slice), ignore_case);
+                for query in queries.iter().chain(entries.iter()) {
+                    prop_assert_eq!(lookup.contains(root, query), legacy.contains(root, query));
+                }
+            }
+        }
+
+        #[test]
+        fn ls_files_stage_parsing_matches_the_legacy_parser(
+            output in assembled(STAGE_FRAGMENTS, 16),
+        ) {
+            let parsed: Vec<(Vec<u8>, bool)> = git_parse::parse_ls_files_stage(&output)
+                .into_iter()
+                .map(|entry| (span_bytes(&output, entry.path).to_vec(), entry.is_gitlink))
+                .collect();
+            prop_assert_eq!(parsed, legacy_ls_files_stage(&output));
+        }
+
+        #[test]
+        fn worktree_list_parsing_matches_the_legacy_parser(
+            output in assembled(WORKTREE_FRAGMENTS, 16),
+        ) {
+            let parsed = parse_worktree_list(&output).map(|records| {
+                records
+                    .into_iter()
+                    .map(|record| (record.path, record.is_main, record.is_bare))
+                    .collect::<Vec<_>>()
+            });
+            let legacy = legacy_worktree_list(&output);
+            match (parsed, legacy) {
+                (Ok(parsed), Ok(legacy)) => prop_assert_eq!(parsed, legacy),
+                (Err(parsed), Err(legacy)) => {
+                    prop_assert_eq!(parsed.to_string(), legacy.to_string());
+                }
+                (parsed, legacy) => prop_assert!(false, "{parsed:?} vs {legacy:?}"),
+            }
+        }
+
+        #[test]
+        fn check_ignore_parsing_matches_the_legacy_parser(
+            output in assembled(IGNORE_FRAGMENTS, 20),
+        ) {
+            let parsed = parse_check_ignore_output(&output).map(|records| {
+                records
+                    .into_iter()
+                    .map(|record| {
+                        (
+                            record.path.as_str().to_string(),
+                            record.ignored,
+                            record
+                                .match_info
+                                .map(|info| (info.source_file, info.line, info.pattern)),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let legacy = legacy_check_ignore(&output);
+            match (parsed, legacy) {
+                (Ok(parsed), Ok(legacy)) => prop_assert_eq!(parsed, legacy),
+                (Err(parsed), Err(legacy)) => {
+                    prop_assert_eq!(parsed.to_string(), legacy.to_string());
+                }
+                (parsed, legacy) => prop_assert!(false, "{parsed:?} vs {legacy:?}"),
+            }
+        }
+
+        #[test]
+        fn nul_list_parsing_matches_split_and_skip_empty(
+            output in assembled(WORKTREE_FRAGMENTS, 16),
+        ) {
+            let parsed: Vec<&[u8]> = git_parse::parse_nul_list(&output)
+                .into_iter()
+                .map(|span| span_bytes(&output, span))
+                .collect();
+            let legacy: Vec<&[u8]> = output
+                .split(|&b| b == 0)
+                .filter(|entry| !entry.is_empty())
+                .collect();
+            prop_assert_eq!(parsed, legacy);
+        }
+
+        #[test]
+        fn line_ending_trim_matches_the_legacy_trim(output in assembled(LINE_FRAGMENTS, 6)) {
+            prop_assert_eq!(
+                trim_git_line_ending(&output),
+                legacy_trim_git_line_ending(&output)
+            );
+        }
+
+        #[test]
+        fn backend_selection_matches_the_legacy_match(
+            value in "[ \t\n]{0,2}(gix|cli|GIX|Cli|cLI|gx|git|xgix|\u{212a}|\u{130}){0,2}[ \t\n\u{3000}]{0,2}",
+        ) {
+            prop_assert_eq!(parse_git_backend_kind(&value).ok(), legacy_backend(&value));
+        }
+
+        #[test]
+        fn missing_repository_phrase_matches_str_contains(
+            message in "(fatal: |not a |git |repository|NOT A GIT REPOSITORY|\u{130}|x){0,6}",
+        ) {
+            let lowered = message.to_lowercase();
+            prop_assert_eq!(
+                git_policy::mentions_missing_repository(lowered.as_bytes()),
+                lowered.contains("not a git repository")
+            );
+        }
+    }
+
+    // ---- filesystem identity parity ----
+
+    /// Every subset of a small name set as the index, every name as a query,
+    /// on a real directory where some differently-cased names are hard links
+    /// of others: identity confirmation must agree with the legacy lookup.
+    #[cfg(unix)]
+    #[test]
+    fn tracked_lookup_identity_checks_match_the_legacy_lookup() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("a.env"), "a").unwrap();
+        std::fs::write(root.join("b.env"), "b").unwrap();
+        // On a case-folding volume these already alias; elsewhere make the
+        // differently-cased spellings hard links so identities collide.
+        if !root.join("A.env").exists() {
+            std::fs::hard_link(root.join("a.env"), root.join("A.env")).unwrap();
+            std::fs::hard_link(root.join("a.env"), root.join("B.env")).unwrap();
+        }
+        let names: [&[u8]; 6] = [b"a.env", b"A.env", b"b.env", b"B.env", b"c.env", b"C.env"];
+        for mask in 0u32..(1 << names.len()) {
+            let entries: Vec<Vec<u8>> = names
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, name)| name.to_vec())
+                .collect();
+            for ignore_case in [false, true] {
+                let legacy = LegacyLookup::new(&entries, ignore_case);
+                let lookup = TrackedPathLookup::new(entries.iter().map(Vec::as_slice), ignore_case);
+                for query in names {
+                    assert_eq!(
+                        lookup.contains(root, query),
+                        legacy.contains(root, query),
+                        "entries {entries:?}, query {query:?}, ignore_case {ignore_case}"
+                    );
+                }
+            }
+        }
+    }
+
+    // ---- glue conversions ----
+
+    #[test]
+    fn index_stamps_distinguish_every_fingerprint_component() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let id = Some(FileId { dev: 1, ino: 2 });
+        let base = UNIX_EPOCH + Duration::new(1_700_000_000, 5);
+        let stamp = index_stamp(id, 10, Some(base));
+        assert_eq!(stamp, index_stamp(id, 10, Some(base)));
+        for other in [
+            index_stamp(None, 10, Some(base)),
+            index_stamp(Some(FileId { dev: 0, ino: 0 }), 10, Some(base)),
+            index_stamp(Some(FileId { dev: 1, ino: 3 }), 10, Some(base)),
+            index_stamp(id, 11, Some(base)),
+            index_stamp(id, 10, None),
+            index_stamp(id, 10, Some(base + Duration::from_nanos(1))),
+            index_stamp(id, 10, Some(UNIX_EPOCH)),
+        ] {
+            assert_ne!(stamp, other);
+        }
+        // The epoch itself, and times on either side of it, stay distinct.
+        let before = UNIX_EPOCH - Duration::new(3, 7);
+        let after = UNIX_EPOCH + Duration::new(3, 7);
+        assert_ne!(
+            index_stamp(id, 0, Some(before)),
+            index_stamp(id, 0, Some(after))
+        );
+        assert_ne!(
+            index_stamp(id, 0, Some(UNIX_EPOCH)),
+            index_stamp(id, 0, None)
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn file_ids_carry_both_identity_components() {
+        assert_eq!(file_id((7, 9)), FileId { dev: 7, ino: 9 });
+    }
+
+    #[test]
+    fn unset_and_non_unicode_backend_settings_are_decided_by_the_kernel() {
+        assert_eq!(
+            select_git_backend(&Err(std::env::VarError::NotPresent)).unwrap(),
+            GitBackendKind::Gix
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let raw = std::ffi::OsString::from_vec(b"cl\xffi".to_vec());
+            let error = select_git_backend(&Err(std::env::VarError::NotUnicode(raw.clone())))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("WAFT_GIT_BACKEND={raw:?} is not valid Unicode")),
+                "{error}"
+            );
+        }
     }
 }
