@@ -18,7 +18,8 @@ groups cover:
 - A negation-heavy nested case that exercises ancestor checks.
 - Default gix candidate enumeration as file count grows.
 - Validation of large rule files, including duplicate/shadowed-negation lint
-  scans.
+  scans, and 10,000 to 100,000 repeated negations with no literal directory
+  exclusion, whose shadow check should cost nothing.
 - Copy planning as eligible path count and path depth grow.
 - Context resolution (`resolve_context` for `copy`) as the number of listed
   worktrees grows, with an in-memory Git backend.

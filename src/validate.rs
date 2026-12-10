@@ -1014,6 +1014,103 @@ mod tests {
         }
     }
 
+    /// Comments, blank lines, ordinary patterns, glob and escaped
+    /// exclusions and negations mixed together: every negation names the
+    /// *first* matching literal directory exclusion, warnings stay in line
+    /// order with the duplicate warning first, and line numbers are 1-based.
+    #[test]
+    fn lint_interspersed_names_first_directory_exclusion() {
+        let content = "\
+# leading comment
+!early.env
+
+*.log
+a*/
+\\!b/
+\\#c/
+!a/x
+!b/x
+src/
+src/gen/
+  # indented comment
+!src/gen/keep.rs
+*.log
+!src/gen/keep.rs
+gen/
+
+!gen/a
+!other
+";
+        let ws = "(git will not descend into excluded directories)";
+        let expected = vec![
+            (
+                13,
+                format!(
+                    "negation '!src/gen/keep.rs' is likely shadowed by directory exclusion 'src' {ws}"
+                ),
+            ),
+            (
+                14,
+                "duplicate pattern '*.log' (first appeared on line 4)".to_string(),
+            ),
+            (
+                15,
+                "duplicate pattern '!src/gen/keep.rs' (first appeared on line 13)".to_string(),
+            ),
+            (
+                15,
+                format!(
+                    "negation '!src/gen/keep.rs' is likely shadowed by directory exclusion 'src' {ws}"
+                ),
+            ),
+            (
+                18,
+                format!("negation '!gen/a' is likely shadowed by directory exclusion 'gen' {ws}"),
+            ),
+        ];
+        assert_eq!(kernel_suspicious_patterns(content), expected);
+        assert_eq!(legacy_suspicious_patterns(content), expected);
+    }
+
+    /// Many repeated negations with no literal directory exclusion, mixed
+    /// with comments, blank lines and ordinary patterns. Only duplicate
+    /// warnings appear; then one late directory exclusion shadows only the
+    /// negations after it.
+    #[test]
+    fn lint_many_negations_without_directory_exclusions() {
+        const CYCLE: [&str; 5] = ["!keep.env", "# comment", "", "*.log", "!keep/x"];
+        let mut content = String::new();
+        for i in 0..30_000 {
+            content.push_str(CYCLE[i % CYCLE.len()]);
+            content.push('\n');
+        }
+        let findings = kernel_suspicious_patterns(&content);
+        assert_eq!(findings, legacy_suspicious_patterns(&content));
+        assert_eq!(findings.len(), 3 * (30_000 / 5 - 1));
+        assert!(
+            findings
+                .iter()
+                .all(|(_, m)| m.starts_with("duplicate pattern"))
+        );
+
+        content.push_str("keep/\n!keep/x\n!keep.env\n");
+        let findings = kernel_suspicious_patterns(&content);
+        assert_eq!(findings, legacy_suspicious_patterns(&content));
+        let shadowed: Vec<_> = findings
+            .iter()
+            .filter(|(_, m)| m.starts_with("negation"))
+            .collect();
+        assert_eq!(
+            shadowed,
+            [&(
+                30_002,
+                "negation '!keep/x' is likely shadowed by directory exclusion 'keep' \
+                 (git will not descend into excluded directories)"
+                    .to_string()
+            )]
+        );
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
 

@@ -21,6 +21,7 @@ const SMALL_SIZES: &[usize] = &[128, 512, 2_048];
 const RULE_SIZES: &[usize] = &[16, 64, 256, 1_024];
 const DEPTH_SIZES: &[usize] = &[4, 16, 64, 128];
 const VALIDATION_SIZES: &[usize] = &[64, 256, 1_024];
+const NEGATION_SIZES: &[usize] = &[10_000, 30_000, 100_000];
 const PLANNER_SIZES: &[usize] = &[128, 512, 2_048, 8_192];
 const WORKTREE_SIZES: &[usize] = &[100, 1_000, 5_000, 10_000];
 
@@ -168,6 +169,20 @@ impl ValidationFixture {
         Self::with_worktreeinclude(content)
     }
 
+    /// Repeated negations interspersed with comments, blank lines and
+    /// ordinary patterns, and no literal directory exclusion at all. Every
+    /// line repeats one of the first few, so duplicate detection stops early
+    /// and the shadow check is the only scan that could grow with the file.
+    fn negations_without_dir_exclusions(lines: usize) -> Self {
+        const CYCLE: [&str; 5] = ["!keep.env", "# comment", "", "*.log", "!other/keep.env"];
+        let mut content = String::new();
+        for i in 0..lines {
+            content.push_str(CYCLE[i % CYCLE.len()]);
+            content.push('\n');
+        }
+        Self::with_worktreeinclude(content)
+    }
+
     fn with_worktreeinclude(content: String) -> Self {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().to_path_buf();
@@ -204,7 +219,9 @@ impl GitBackend for NoConfigGit {
     }
 
     fn gitlinks(&self, _source_root: &Path) -> WaftResult<HashSet<String>> {
-        unreachable!("validation benchmark only reads config")
+        // The validation walk asks which paths are submodules; the fixture
+        // has none.
+        Ok(HashSet::new())
     }
 
     fn check_ignore(
@@ -616,6 +633,31 @@ fn bench_validation(c: &mut Criterion) {
         );
     }
     shadowed.finish();
+
+    let negation_fixtures: Vec<_> = NEGATION_SIZES
+        .iter()
+        .copied()
+        .map(|lines| {
+            (
+                lines,
+                ValidationFixture::negations_without_dir_exclusions(lines),
+            )
+        })
+        .collect();
+    let mut negations = c.benchmark_group("validate_negations_without_dir_exclusions");
+    for (lines, fixture) in &negation_fixtures {
+        negations.throughput(Throughput::Elements(*lines as u64));
+        negations.bench_with_input(BenchmarkId::from_parameter(lines), fixture, |b, fixture| {
+            b.iter(|| {
+                black_box(waft::validate::validate(
+                    black_box(&fixture.ctx),
+                    &git,
+                    SymlinkPolicy::Follow,
+                ))
+            });
+        });
+    }
+    negations.finish();
 }
 
 fn bench_planner(c: &mut Criterion) {

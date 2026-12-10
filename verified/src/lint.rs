@@ -321,14 +321,28 @@ fn first_earlier_copy(lines: &[&[u8]], i: usize) -> (r: Option<usize>)
     None
 }
 
+/// `dirs` lists, in increasing order, exactly the indices of the literal
+/// directory exclusions among the first `n` lines.
+spec fn spec_dir_index(lines: Seq<Seq<u8>>, dirs: Seq<usize>, n: int) -> bool {
+    &&& forall|p: int|
+        0 <= p < dirs.len() ==> #[trigger] dirs[p] < n && spec_dir_exclusion(lines[dirs[p] as int])
+    &&& forall|p: int, q: int| 0 <= p < q < dirs.len() ==> #[trigger] dirs[p] < #[trigger] dirs[q]
+    &&& forall|k: int| 0 <= k < n && spec_dir_exclusion(#[trigger] lines[k]) ==> dirs.contains(k as usize)
+}
+
 /// The least `d < i` that is a literal directory exclusion prefixing `body`.
-fn first_shadowing_dir(lines: &[&[u8]], dir_flags: &[bool], i: usize, body: &[u8]) -> (r: Option<
-    usize,
->)
+///
+/// Only the listed directory exclusions are tested, so a file without any
+/// costs nothing here however many negations it has.
+fn first_shadowing_dir(
+    lines: &[&[u8]],
+    dirs: &[usize],
+    Ghost(i): Ghost<usize>,
+    body: &[u8],
+) -> (r: Option<usize>)
     requires
         i < lines@.len(),
-        dir_flags@.len() == i,
-        forall|k: int| 0 <= k < i ==> dir_flags@[k] == spec_dir_exclusion(#[trigger] lines@[k]@),
+        spec_dir_index(spec_views(lines@), dirs@, i as int),
         spec_negation(lines@[i as int]@),
         body@ == lines@[i as int]@.drop_first(),
     ensures
@@ -339,23 +353,53 @@ fn first_shadowing_dir(lines: &[&[u8]], dir_flags: &[bool], i: usize, body: &[u8
         },
 {
     let ghost v = spec_views(lines@);
-    let mut d: usize = 0;
-    while d < i
+    let mut p: usize = 0;
+    while p < dirs.len()
         invariant
-            d <= i,
+            p <= dirs@.len(),
             i < lines@.len(),
             v == spec_views(lines@),
-            dir_flags@.len() == i,
-            forall|k: int| 0 <= k < i ==> dir_flags@[k] == spec_dir_exclusion(#[trigger] lines@[k]@),
+            spec_dir_index(v, dirs@, i as int),
             body@ == v[i as int].drop_first(),
-            forall|k: int| 0 <= k < d ==> !#[trigger] spec_earlier_shadow(v, i as int, k),
-        decreases i - d,
+            forall|q: int|
+                0 <= q < p ==> !#[trigger] spec_earlier_shadow(v, i as int, dirs@[q] as int),
+        decreases dirs.len() - p,
     {
+        let d = dirs[p];
+        assert(dirs@[p as int] < i);
         assert(lines@[d as int]@ == v[d as int]);
-        if dir_flags[d] && is_prefix(lines[d], body) {
+        if is_prefix(lines[d], body) {
+            proof {
+                // Any earlier shadowing line is listed, and the list is
+                // increasing, so it would sit before position `p`.
+                assert forall|k: int| 0 <= k < d implies !#[trigger] spec_earlier_shadow(
+                    v,
+                    i as int,
+                    k,
+                ) by {
+                    if spec_earlier_shadow(v, i as int, k) {
+                        assert(v[k] == v[k]);
+                        assert(dirs@.contains(k as usize));
+                        let q = choose|q: int| 0 <= q < dirs@.len() && dirs@[q] == k as usize;
+                        if q > p {
+                            assert(dirs@[p as int] < dirs@[q]);
+                        }
+                    }
+                }
+            }
             return Some(d);
         }
-        d += 1;
+        p += 1;
+    }
+    proof {
+        assert forall|d: int| !#[trigger] spec_earlier_shadow(v, i as int, d) by {
+            if spec_earlier_shadow(v, i as int, d) {
+                assert(v[d] == v[d]);
+                assert(dirs@.contains(d as usize));
+                let q = choose|q: int| 0 <= q < dirs@.len() && dirs@[q] == d as usize;
+                assert(spec_earlier_shadow(v, i as int, dirs@[q] as int));
+            }
+        }
     }
     None
 }
@@ -363,21 +407,24 @@ fn first_shadowing_dir(lines: &[&[u8]], dir_flags: &[bool], i: usize, body: &[u8
 /// Lint the trimmed lines of one rule file.
 ///
 /// Returns one verdict per line, in line order. Line indices are 0-based.
+/// The shadow check tests only the earlier literal directory exclusions,
+/// which this loop lists in line order as it goes, so a file without any
+/// directory exclusion pays nothing for it however many negations it has.
 pub fn lint_lines(lines: &[&[u8]]) -> (out: Vec<LineLint>)
     ensures
         spec_lint_ok(spec_views(lines@), out@),
 {
     let ghost v = spec_views(lines@);
     let mut out: Vec<LineLint> = Vec::new();
-    let mut dir_flags: Vec<bool> = Vec::new();
+    // Indices of the literal directory exclusions seen so far, in order.
+    let mut dirs: Vec<usize> = Vec::new();
     let mut i: usize = 0;
     while i < lines.len()
         invariant
             i <= lines@.len(),
             v == spec_views(lines@),
             out@.len() == i,
-            dir_flags@.len() == i,
-            forall|k: int| 0 <= k < i ==> dir_flags@[k] == spec_dir_exclusion(#[trigger] lines@[k]@),
+            spec_dir_index(v, dirs@, i as int),
             forall|k: int| 0 <= k < i ==> spec_duplicate_verdict(v, k, #[trigger] out@[k].duplicate_of),
             forall|k: int| 0 <= k < i ==> spec_shadow_verdict(v, k, #[trigger] out@[k].shadowed_by),
         decreases lines.len() - i,
@@ -392,11 +439,28 @@ pub fn lint_lines(lines: &[&[u8]]) -> (out: Vec<LineLint>)
         let shadowed_by = if is_negation(line) {
             let body = &line[1..];
             assert(body@ =~= line@.drop_first());
-            first_shadowing_dir(lines, dir_flags.as_slice(), i, body)
+            first_shadowing_dir(lines, dirs.as_slice(), Ghost(i), body)
         } else {
             None
         };
-        dir_flags.push(is_dir_exclusion(line));
+        let ghost old_dirs = dirs@;
+        if is_dir_exclusion(line) {
+            dirs.push(i);
+        }
+        proof {
+            assert forall|k: int|
+                0 <= k < i + 1 && spec_dir_exclusion(#[trigger] v[k]) implies dirs@.contains(
+                k as usize,
+            ) by {
+                if k < i {
+                    assert(old_dirs.contains(k as usize));
+                    let q = choose|q: int| 0 <= q < old_dirs.len() && old_dirs[q] == k as usize;
+                    assert(dirs@[q] == k as usize);
+                } else {
+                    assert(dirs@[dirs@.len() - 1] == i);
+                }
+            }
+        }
         out.push(LineLint { duplicate_of, shadowed_by });
         i += 1;
     }
