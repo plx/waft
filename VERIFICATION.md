@@ -11,12 +11,12 @@ this file covers proofs.
 
 | | |
 | --- | --- |
-| Verified crate | `waft-verified` (`verified/`): 933 items verified, 0 errors, with Verus's `--no-cheating` check on the crate |
+| Verified crate | `waft-verified` (`verified/`): 934 items verified, 0 errors, with Verus's `--no-cheating` check on the crate |
 | Trusted items in that crate | None: no `assume`, `admit`, `external_body`, `assume_specification`, `uninterp` or `verus::trusted`. The proofs still rely on 17 traits production implements, one unverified `vstd` function and `vstd`'s specifications of the standard library; see [Trust boundary](#trust-boundary). |
-| Kernel size | 4,984 executable lines, with 9,317 specification and 9,022 proof lines (Verus `line_count`) |
+| Kernel size | 4,992 executable lines, with 9,320 specification and 8,987 proof lines (Verus `line_count`) |
 | Production use | Ten areas of `src/` hand their main decisions to the kernels: paths, context and CLI policy, configuration, validation and reports, the Git backend, the rule engine, planning, execution and the index lock, file checks, and publication. What stays in production is listed under [Outside the verified boundary](#outside-the-verified-boundary). |
-| Production code | 6,757 non-test, non-comment, non-blank lines in `src/` on `main` before this work, 7,290 now. The growth is glue: conversions between production and kernel types, the trait implementations, and the drivers that perform the effects the kernels request. |
-| Behavior | Identical to `main` across 2,321 end-to-end CLI invocation pairs; one reachable panic is now an existing error ([details](#behavior-and-cost)) |
+| Production code | 6,757 non-test, non-comment, non-blank lines in `src/` on `main` before this work, 7,293 now. The growth is glue: conversions between production and kernel types, the trait implementations, and the drivers that perform the effects the kernels request. |
+| Behavior | Identical to `main` across 2,321 end-to-end CLI invocation pairs; one reachable panic is now an existing error, and a later security fix changed exclusion verdicts on both ([details](#behavior-and-cost)) |
 | Cost | Release binary +1.7%; nine more crates to compile (`waft-verified`, `vstd` and seven Verus support crates); the Verus check takes about half a minute |
 
 ## What "verified" means here
@@ -135,12 +135,12 @@ and executable lines, and the [Trust boundary](#trust-boundary) lists them.
 | [Configuration policy](#configuration-policy) | `src/config.rs` | Setting names and values; layer precedence and profiles; TOML validation and its first error; `WAFT_*` parsing; project-config discovery boundary; user-config location | 1,046 / 1,400 / 578 |
 | [Validation, lint and list/info reports](#validation-lint-and-listinfo-reports) | `src/validate.rs`, `src/subcommands/` | Validation gate and severities; rule-file symlink handling; lint findings; `list` and `info` action labels | 666 / 462 / 440 |
 | [Git backend](#git-backend) | `src/git.rs` | Tracked-path lookup; parsing of Git output; backend and case-folding policy; index cache step; rule-file existence | 1,310 / 1,493 / 659 |
-| [Rule engine](#rule-engine) | `src/worktreeinclude.rs`, `src/worktreeinclude_engine.rs`, `src/policy_filter.rs`, `src/subcommands/mod.rs` | Rule-file precedence and verdicts; rule-line grammar; exclusion verdicts; which rules apply; empty-selection diagnosis | 922 / 883 / 366 |
+| [Rule engine](#rule-engine) | `src/worktreeinclude.rs`, `src/worktreeinclude_engine.rs`, `src/policy_filter.rs`, `src/subcommands/mod.rs` | Rule-file precedence and verdicts; rule-line grammar; exclusion verdicts; which rules apply; empty-selection diagnosis | 925 / 848 / 374 |
 | [Planner](#planner) | `src/planner.rs`, `src/eligibility_groups.rs`, `src/model.rs` | Per-file plan decisions; destination classification; directory promotion; manifest ordering and deduplication; dry-run accounting and exit status | 929 / 1,006 / 646 |
 | [Executor and Git index lock](#executor-and-git-index-lock) | `src/executor.rs` | Plan loop and counters; output and exit-status policy; index-lock retries; lock cleanup when a signal arrives | 1,368 / 968 / 423 |
 | [File checks: fingerprints, path components, comparison and stability](#file-checks-fingerprints-path-components-comparison-and-stability) | `src/fs.rs` | Content fingerprints; safe path walks; file comparison; stability checks; errno classification; retry and directory-creation steps | 664 / 693 / 311 (+10) |
 | [Publication protocols](#publication-protocols) | `src/fs.rs` (Unix) | No-clobber publication; which names cleanup may remove; exchange and displacement replacement with undo; permission repair; step order | 1,520 / 1,054 / 1,003 (+42) |
-| **Total** | | | **9,317 / 9,022 / 4,984 (+52)** |
+| **Total** | | | **9,320 / 8,987 / 4,992 (+52)** |
 
 A "(+n)" counts lines that hold both proof and executable code.
 
@@ -862,7 +862,10 @@ candidates come from; and which cause an empty selection reports. Glob
 matching stays in the `ignore` crate behind oracle traits. The kernels were
 written to mirror the replaced code (checked by review and tests, not by
 proof), not Git; a hand-written model, `rules::reference`, states where the
-two agree and where they differ.
+two agree and where they differ. The exclusion kernel is the exception: a
+later security fix replaced its specification, so that the built-in
+exclusion set and the extra excludes are separate matchers and negation among
+the extras follows Git (see the changelog).
 
 **Verified decisions**
 - `precedence::explain` in `explain_path` (the `git` engine, also used by
@@ -879,7 +882,7 @@ two agree and where they differ.
   diagnosis use); `selection::wt_entry_consulted` in
   `collect_wt_literal_negations` and, through `git_policy::rule_file_counts`,
   in the existence walk (Git backend section).
-- `exclusion::path_excluded` in `path_excluded` (`src/policy_filter.rs`),
+- `exclusion::path_excluded` in `Excluder::excludes` (`src/policy_filter.rs`),
   answered by `ExclusionLevels`; `exclusion::exclusion_folds_case` in
   `effective_case_insensitive`.
 - `selection::selection_source` in `select_candidates`;
@@ -946,14 +949,26 @@ two agree and where they differ.
   `wt_negation_target` trims whitespace at both ends and returns a range
   exactly when the text starts with `!` and has no `*`, `?`, `[` or `]` after
   it; the range drops one leading `/` if present. *Postconditions.*
-- `path_excluded` returns whether the first level with a verdict (the path,
-  each parent, then the empty path) is a selection, asking the levels in
-  order and none past it; `exclusion_folds_case` is
-  `core.ignoreCase || platform may alias`. *Postconditions.* Without negated
-  matches, a candidate is excluded iff some level is selected. Below an
-  excluded directory every path is excluded unless a negated pattern matches
-  it or a directory between them; the exception follows from the level order
-  the kernel keeps from the replaced code. *Lemmas about the specification.*
+- `path_excluded` returns whether some level (the path, then each parent
+  directory, never the empty path) is selected by the built-in matcher or by
+  the extras matcher, asking the levels in order and none past the first
+  selected one; `exclusion_folds_case` is
+  `core.ignoreCase || platform may alias`. *Postconditions.* If the built-in
+  matcher selects any level, the candidate is excluded, and stays excluded
+  with the extras' verdicts replaced by any others at every level
+  (`theorem_extras_cannot_negate_builtin`). Below an excluded directory every
+  path is excluded, negations notwithstanding
+  (`theorem_excluded_directory_excludes_subtree`).
+  `lemma_negated_extra_cannot_reinclude_guarded_path` exhibits the reported
+  case: `.claude/settings.json` stays excluded under the built-in `.claude/`
+  with an extra `!.claude/settings.json` or `!*`. *Lemmas about the
+  specification.* That no extra can negate a built-in pattern also rests on
+  production compiling the two pattern lists into separate matchers; that a
+  negated extra overrides earlier extras at its own level rests on `ignore`'s
+  last-match-wins (see below). `extras_follow_git_exclude_semantics` in
+  `tests/exclusion_integration.rs` compares the extras with
+  `git ls-files -o -i --exclude-from` on 20 pattern sets, which tests
+  production, not the kernel.
 - `selection_source`: with a rule file, `WtSubtractive` under `wt-0.39`, else
   `PerPathEngine`; without one, `when_missing` alone picks `Blank` or
   `AllIgnored`. `rule_file_consulted` holds iff the location resolves to a
@@ -984,14 +999,19 @@ two agree and where they differ.
   parent that passes the gate, reads and compiles; others are skipped) and
   the ancestor list (`Path::parent` steps, parent first, empty path
   excluded).
-- `ExclusionLevels` asks `matched` per `Path::parent` level (the path with
-  its `Path::is_dir`, which follows symlinks; every parent as a directory);
-  that equals `ignore` 0.4.33's own walk only because its prefix strip is the
-  identity on a candidate without a root or leading `.` component under an
-  absolute matcher root (`root_strip_is_identity`, true for the CLI).
-  Otherwise one level holds `matched_path_or_any_parents` itself and the
-  theorems cover that level only. `level_walk_matches_ignore_parent_walk`
-  compares both cases with `ignore` on sample roots, patterns and paths.
+- `ExclusionLevels` asks the built-in matcher and the extras matcher
+  `matched` per level: the path with its `Path::is_dir` (which follows
+  symlinks), then each `Path::ancestors` step but the empty path, as a
+  directory. `build_excluder_with_case` compiles the built-in patterns and the
+  extras into separate matchers, both rooted at `/`. `ignore` 0.4.33 strips
+  its root only from a candidate that begins with it, and a
+  repository-relative level has no root, so every level is matched as given
+  whatever source root the caller passed (a leading `./`, which `RepoRelPath`
+  rules out, would also be stripped).
+  `level_walk_asks_both_matchers_at_each_level` compares the kernel's verdict
+  with that rule computed directly from `Gitignore::matched` on sample
+  patterns and paths, and `negated_extra_cannot_reinclude_guarded_path` pins
+  the lemma's two tables to `ignore`.
 - `RuleFilePath`, `DiagnosisProbes` and `walk::entry_kind` report the
   filesystem facts they name, stably for one decision (the later read is not
   covered); the Git backend's existence walk and candidate lists are right.
@@ -1003,7 +1023,7 @@ two agree and where they differ.
   `Glob::original`; when no recorded text equals it (a line ending in an
   escaped space, per the hand-written `ignore_original_text` model),
   `glob_line_info` reports line 0, preserved as-is.
-- `path_match_kind` and `ExclusionLevels::query_level` map `ignore::Match` to
+- `path_match_kind` and `policy_filter::verdict` map `ignore::Match` to
   `MatchKind` faithfully; the `policy::vocab` `From` conversions in
   `src/config.rs` are faithful; `effective_case_insensitive` passes
   `cfg!(any(target_os = "macos", windows))` as the platform-may-alias fact.
@@ -1012,8 +1032,9 @@ two agree and where they differ.
 
 **Still unverified here**
 - Glob compilation and matching, the handling of lines or files `ignore`
-  rejects, and the exclusion matcher's pattern order
-  (`build_excluder_with_case` adds the built-ins, then the extras):
+  rejects, and which patterns each exclusion matcher holds
+  (`build_excluder_with_case` compiles the built-ins and the extras
+  separately, the extras in layer order):
   `ignore`/`globset` semantics, outside Verus's reach here, and
   configuration glue.
 - The applicable-directory, ancestor and exclusion-level lists: `std::path`
@@ -1031,11 +1052,11 @@ two agree and where they differ.
   `note_empty_selection`), `engine_for` dispatch and the
   `TOOLING_V1_PATTERNS` list: formatting, dispatch and data.
 
-**Size:** 922 spec / 883 proof / 366 exec lines, 0 trusted. `line_count`
+**Size:** 925 spec / 848 proof / 374 exec lines, 0 trusted. `line_count`
 does not mark the oracle contracts trusted: it counts their spec functions as
 spec and their method signatures and contract clauses mostly as exec. By
 file: `rules/precedence.rs` 316/354/133, `rules/reference.rs` 209/261/0,
-`rules/lines.rs` 126/115/65, `exclusion.rs` 74/101/28, `selection.rs`
+`rules/lines.rs` 126/115/65, `exclusion.rs` 77/66/36, `selection.rs`
 197/52/140; `rules.rs` holds only documentation and module declarations.
 
 ### Planner
@@ -1697,7 +1718,7 @@ method does what it names.
 | --- | --- | --- |
 | `Identity` (`publish::trace`) | `Ident` in `src/fs.rs` (Unix only) | `same_inode` compares exactly `(st_dev, st_ino)`, the pair `Identity::ino` abstracts and the same comparison `name_holds_inode` makes when it proves a name for the kernel. |
 | `RuleMatchOracle` (`rules::precedence`) | `ContextMatchers` in `src/worktreeinclude.rs` | `contexts` and `ancestors` count the applicable rule files and the path's non-empty ancestors (parent first), `query_path(ctx)` returns rule file `ctx`'s `Gitignore::matched_path_or_any_parents` verdict for the path, and `query_ancestor(anc, ctx)` returns the glob exactly when `Gitignore::matched(ancestor, true)` is an `Ignore` (selecting) match, all fixed for one evaluation. |
-| `LevelMatchOracle` (`exclusion`) | `ExclusionLevels` in `src/policy_filter.rs` | `query_level(l)` returns the exclusion matcher's `Gitignore::matched` verdict for level `l` (the path with its own `is_dir`, then each parent as a directory, ending with the empty path), or a single level holding `matched_path_or_any_parents`'s verdict when `ignore`'s root strip could change a level, with `levels` and every answer fixed for one candidate. |
+| `LevelMatchOracle` (`exclusion`) | `ExclusionLevels` in `src/policy_filter.rs` | `query_level(l)` returns the built-in matcher's and the extras matcher's `Gitignore::matched` verdicts for level `l` (the path with its own `is_dir`, then each parent as a directory, without the empty path). The built-in matcher holds only the built-in patterns and the extras matcher only the extras, both rooted so that `ignore` strips nothing from a level, with `levels` and every answer fixed for one candidate. |
 | `RuleFileProbe` (`selection`) | `RuleFilePath` in `src/worktreeinclude.rs` | `probe_is_file` reports whether the rule-file path resolves, following symlinks, to a regular file and `probe_is_symlink` whether the path itself is a symlink (false when its metadata cannot be read), both stable for one decision. |
 | `DiagnosisFacts` (`selection`) | `DiagnosisProbes` in `src/subcommands/mod.rs` | Each probe reports the fact it names (the root `.worktreeinclude` is a symlink, false when its metadata cannot be read; `root_rule_file_is_consulted`, the root-only engine's gate, admits it; `GitBackend::worktreeinclude_exists_anywhere` under `follow` finds a rule file, or the error that walk failed with), stable for one diagnosis. |
 | `FoldOracle` (`tracked`) | `UnicodeCaseFolding` in `src/git.rs` | `fold_key` is a deterministic function of the path bytes alone, so index entries and queries fold identically; which spellings count as case variants is whatever this fold says, while an exact index spelling is recognized without it. |
@@ -1802,8 +1823,12 @@ an adversarial review after it was written, a fix pass, and an independent audit
 of the fixes. The merged tree was then checked as a whole at commit `2d47a55`.
 Two later changes, one shared symlink-policy model and one shared
 path-component model, were reviewed, mutation-tested and audited on their own.
-On the final tree the Verus gate, the test suite and the end-to-end comparison
-pass.
+A third, the exclusion fix that replaced the exclusion kernel's
+specification, was mutation-tested (9 mutants, all rejected by Verus) and
+vacuity-probed (4 probes, all failing as required) by its author; it has not
+had an independent audit. On the final tree the Verus gate and the test suite
+pass. The end-to-end comparison ran before the exclusion fix (see
+[Behavior and cost](#behavior-and-cost)).
 
 - **Claims audit.** Reviewers checked each claimed theorem against its Verus
   text: the quantifiers, the conditions, and whether it is a postcondition of
@@ -1877,6 +1902,13 @@ review and testing, not proof. The one intended change: a reachable
 "outside the repository root" error. One trigger is normalizing `../x` against
 the root `/`.
 
+A later security fix changed the exclusion filter on `main` and here alike,
+together with its kernel: the built-in exclusion set and the extra excludes
+are separate matchers, so a negated extra no longer re-includes a path the
+built-in set excludes, and negation among the extras follows Git (see the
+rule-engine section and the changelog). The comparison below ran before that
+fix and was not repeated.
+
 Evidence that nothing else changed:
 
 - **Test suite.** The full suite passes on every merge.
@@ -1915,7 +1947,9 @@ Writing specifications for existing behavior surfaced latent defects in waft.
 They range from selection corner cases and odd-filesystem robustness to
 misleading diagnostics, and a few could lose data or crash. Apart from the
 panic noted under [Behavior and cost](#behavior-and-cost), this work did not
-fix them, so behavior stayed unchanged. They were reported to the maintainer
+fix them, so behavior stayed unchanged. One has since been fixed separately:
+negated extra excludes re-included paths the built-in exclusion set guards,
+which an earlier version of the exclusion kernel pinned as current behavior. They were reported to the maintainer
 privately, following [SECURITY.md](SECURITY.md).
 
 ## Maintaining the proofs

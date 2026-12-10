@@ -66,7 +66,9 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "SET")]
     pub builtin_exclude_set: Option<BuiltinExcludeSet>,
 
-    /// Extra exclude glob (repeatable).
+    /// Extra exclude pattern in .gitignore syntax (repeatable). A `!`
+    /// negation applies only to other extra excludes, never to the built-in
+    /// set.
     #[arg(long = "extra-exclude", global = true, value_name = "GLOB")]
     pub extra_exclude: Vec<String>,
 
