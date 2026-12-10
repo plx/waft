@@ -16,6 +16,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `.conductor/`, `.git/`, ...) even when `--builtin-exclude-set tooling-v1` was
   given on the command line. The built-in set is now its own matcher, which no
   extra can negate.
+- Treat every file under a sparse index's directory entry as tracked in the
+  default `gix` backend. A sparse index stores tracked files outside the
+  sparse-checkout cone as one directory entry, which the `gix` backend read as
+  a single name: it could select a tracked file recreated there, copy it onto
+  the tracked path in a destination, and replace a recreated tracked
+  destination file under `--overwrite`. The backend now expands those entries
+  from their trees, as `git ls-files` does for the `cli` backend.
 
 ### Changed
 
