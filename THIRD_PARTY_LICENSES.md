@@ -379,6 +379,35 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
+- [`winreg 0.56.0`](https://github.com/gentoo90/winreg-rs)
+
+```text
+Copyright (c) 2015 Igor Shaula
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+```
+
+### <a id="MIT"></a>MIT License
+
+Used by:
+
 - [`tempfile 3.27.0`](https://github.com/Stebalien/tempfile)
 
 ```text
@@ -522,7 +551,10 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - [`lock_api 0.4.14`](https://github.com/Amanieu/parking_lot)
+- [`lock_api 0.5.0`](https://github.com/Amanieu/parking_lot)
 - [`parking_lot 0.12.5`](https://github.com/Amanieu/parking_lot)
+- [`parking_lot 0.13.0`](https://github.com/Amanieu/parking_lot)
+- [`parking_lot_core 0.10.0`](https://github.com/Amanieu/parking_lot)
 - [`parking_lot_core 0.9.12`](https://github.com/Amanieu/parking_lot)
 
 ```text
@@ -663,41 +695,6 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [`heapless 0.8.0`](https://github.com/rust-embedded/heapless)
-
-```text
-Copyright (c) 2017 Jorge Aparicio
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-```
-
-### <a id="MIT"></a>MIT License
-
-Used by:
-
 - [`sha1dc 0.1.5`](https://github.com/srijs/sha1dc)
 
 ```text
@@ -730,40 +727,6 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-```
-
-### <a id="MIT"></a>MIT License
-
-Used by:
-
-- [`stable_deref_trait 1.2.1`](https://github.com/storyyeller/stable_deref_trait)
-
-```text
-Copyright (c) 2017 Robert Grosse
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 ```
 
 ### <a id="MIT"></a>MIT License
@@ -805,42 +768,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [`hash32 0.3.1`](https://github.com/japaric/hash32)
-
-```text
-Copyright (c) 2018 Jorge Aparicio
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-```
-
-### <a id="MIT"></a>MIT License
-
-Used by:
-
-- [`smallvec 1.15.1`](https://github.com/servo/rust-smallvec)
+- [`smallvec 1.16.6`](https://github.com/smallvec/smallvec)
 
 ```text
 Copyright (c) 2018 The Servo Project Developers
@@ -1085,7 +1013,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [`faster-hex 0.10.1`](https://github.com/NervosFoundation/faster-hex)
+- [`faster-hex 2.1.0`](https://github.com/nervosnetwork/faster-hex)
 
 ```text
 MIT License
@@ -1109,6 +1037,28 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Third-party notices
+-------------------
+
+This distribution includes code derived from the following MIT-licensed projects.
+Their copyright and permission notices are included with this distribution:
+
+* stdsimd (SIMD encoding), The Rust Project Developers:
+  https://github.com/rust-lang/stdsimd
+  See LICENSE-THIRD-PARTY/Rust Project Developers.
+  stdsimd offers MIT or Apache-2.0; the included work is used under MIT.
+* fast-hex (SIMD decoding), Zach Bjornson:
+  https://github.com/zbjornson/fast-hex
+  See LICENSE-THIRD-PARTY/fast-hex.
+
+* const-hex (saturating nibble mapping):
+  https://github.com/DaniPopes/const-hex
+  See LICENSE-THIRD-PARTY/const-hex.
+
+* vsimd (ALSW hex decoding), Nugine:
+  https://github.com/Nugine/simd
+  See LICENSE-THIRD-PARTY/vsimd.
 
 ```
 
@@ -1256,13 +1206,13 @@ Used by:
 - [`proc-macro2 1.0.106`](https://github.com/dtolnay/proc-macro2)
 - [`quote 1.0.45`](https://github.com/dtolnay/quote)
 - [`reflink-copy 0.1.30`](https://github.com/cargo-bins/reflink-copy)
-- [`rustix 1.1.5`](https://github.com/bytecodealliance/rustix)
+- [`rustix 1.1.6`](https://github.com/bytecodealliance/rustix)
 - [`rustversion 1.0.22`](https://github.com/dtolnay/rustversion)
-- [`serde 1.0.229`](https://github.com/serde-rs/serde)
-- [`serde_core 1.0.229`](https://github.com/serde-rs/serde)
-- [`serde_derive 1.0.229`](https://github.com/serde-rs/serde)
+- [`serde 1.0.230`](https://github.com/serde-rs/serde)
+- [`serde_core 1.0.230`](https://github.com/serde-rs/serde)
+- [`serde_derive 1.0.230`](https://github.com/serde-rs/serde)
 - [`syn 2.0.117`](https://github.com/dtolnay/syn)
-- [`syn 3.0.3`](https://github.com/dtolnay/syn)
+- [`syn 3.0.10`](https://github.com/dtolnay/syn)
 - [`thiserror-impl 2.0.21`](https://github.com/dtolnay/thiserror)
 - [`thiserror 2.0.21`](https://github.com/dtolnay/thiserror)
 - [`unicode-ident 1.0.24`](https://github.com/dtolnay/unicode-ident)
@@ -1359,49 +1309,49 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [`gix-actor 0.44.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-bitmap 0.6.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-chunk 0.10.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-command 0.12.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-commitgraph 0.41.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-config-value 0.21.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-config 0.62.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-date 0.18.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-diff 0.69.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-discover 0.57.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-error 0.5.1`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-fs 0.24.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-glob 0.29.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-hash 0.28.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-hashtable 0.18.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-ignore 0.24.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-index 0.57.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-lock 26.0.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-macros 0.2.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-object 0.66.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-odb 0.86.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-pack 0.76.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-packetline 0.24.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-parallel 0.50.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-path 0.14.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-protocol 0.67.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-quote 0.10.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-ref 0.69.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-refspec 0.47.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-revision 0.51.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-revwalk 0.37.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-sec 0.16.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-shallow 0.15.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-tempfile 26.0.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-trace 0.3.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-transport 0.61.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-traverse 0.63.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-url 0.40.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-utils 0.5.1`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-validate 0.13.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-worktree 0.58.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix-zlib 0.3.0`](https://github.com/GitoxideLabs/gitoxide)
-- [`gix 0.89.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-actor 0.45.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-bitmap 0.6.2`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-chunk 0.10.2`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-command 0.12.2`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-commitgraph 0.43.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-config-value 0.21.2`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-config 0.63.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-date 0.19.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-diff 0.71.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-discover 0.58.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-error 0.5.3`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-fs 1.0.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-glob 0.30.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-hash 0.29.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-hashtable 0.19.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-ignore 0.25.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-index 0.59.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-lock 27.0.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-macros 0.2.2`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-object 0.67.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-odb 0.88.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-pack 0.78.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-packetline 0.24.2`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-parallel 0.50.2`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-path 0.14.2`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-protocol 0.69.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-quote 0.10.2`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-ref 0.70.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-refspec 0.48.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-revision 0.53.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-revwalk 0.39.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-sec 0.17.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-shallow 0.16.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-tempfile 27.0.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-trace 0.3.2`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-transport 0.63.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-traverse 0.65.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-url 0.41.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-utils 0.5.3`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-validate 0.13.2`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-worktree 0.60.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-zlib 0.4.1`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix 0.91.0`](https://github.com/GitoxideLabs/gitoxide)
 
 ```text
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -1444,13 +1394,12 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 Used by:
 
 - [`aho-corasick 1.1.4`](https://github.com/BurntSushi/aho-corasick)
-- [`byteorder 1.5.0`](https://github.com/BurntSushi/byteorder)
 - [`globset 0.4.18`](https://github.com/BurntSushi/ripgrep/tree/master/crates/globset)
 - [`ignore 0.4.33`](https://github.com/BurntSushi/ripgrep/tree/master/crates/ignore)
-- [`jiff-core 0.1.0`](https://github.com/BurntSushi/jiff)
-- [`jiff-tzdb-platform 0.1.3`](https://github.com/BurntSushi/jiff)
-- [`jiff-tzdb 0.1.6`](https://github.com/BurntSushi/jiff)
-- [`jiff 0.2.35`](https://github.com/BurntSushi/jiff)
+- [`jiff-core 1.1.1`](https://github.com/BurntSushi/jiff)
+- [`jiff-tzdb-platform 1.0.0`](https://github.com/BurntSushi/jiff)
+- [`jiff-tzdb 1.0.0`](https://github.com/BurntSushi/jiff)
+- [`jiff 1.1.1`](https://github.com/BurntSushi/jiff)
 - [`memchr 2.8.0`](https://github.com/BurntSushi/memchr)
 - [`walkdir 2.5.0`](https://github.com/BurntSushi/walkdir)
 
@@ -1653,7 +1602,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [`gix-trace 0.3.0`](https://github.com/GitoxideLabs/gitoxide)
+- [`gix-trace 0.3.2`](https://github.com/GitoxideLabs/gitoxide)
 
 ```text
 The `gix-trace::forest` module is derived from tracing-forest 0.2.0

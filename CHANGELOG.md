@@ -4,6 +4,23 @@ All notable changes to waft will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Security
+
+- Upgrade `gix` from 0.89 to 0.91, which replaces `faster-hex` 0.10 with 2.1
+  and so drops `heapless` 0.8.0 and its nine unsound advisories
+  (RUSTSEC-2026-0574 to RUSTSEC-2026-0582) from the dependency tree.
+- Update `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+  RUSTSEC-2026-0659) and `rustix` to 1.1.6 (RUSTSEC-2026-0486), and replace
+  the yanked `serde` 1.0.229 and `pin-project-lite` 0.2.17 with 1.0.230 and
+  0.2.19.
+
+### Changed
+
+- Raise the minimum supported Rust version from 1.90 to 1.95, which `gix`
+  0.91 requires. The pinned toolchain and CI move to Rust 1.95.0.
+
 ## [0.1.0](https://github.com/plx/waft/releases/tag/v0.1.0) - 2026-09-07
 
 First supported release, from commit
