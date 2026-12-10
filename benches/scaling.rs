@@ -19,6 +19,7 @@ use waft::path::RepoRelPath;
 
 const SMALL_SIZES: &[usize] = &[128, 512, 2_048];
 const RULE_SIZES: &[usize] = &[16, 64, 256, 1_024];
+const COMMENT_SIZES: &[usize] = &[0, 64, 1_024];
 const DEPTH_SIZES: &[usize] = &[4, 16, 64, 128];
 const VALIDATION_SIZES: &[usize] = &[64, 256, 1_024];
 const NEGATION_SIZES: &[usize] = &[10_000, 30_000, 100_000];
@@ -74,6 +75,25 @@ impl RuleCountFixture {
         }
         content.push_str("target.env\n");
         write_file(&root.join(".worktreeinclude"), &content);
+        Self { _tmp: tmp, root }
+    }
+}
+
+/// One active rule after `comments` long first-column comment lines.
+struct CommentFixture {
+    _tmp: TempDir,
+    root: PathBuf,
+}
+
+impl CommentFixture {
+    fn new(comments: usize) -> Self {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let comment = format!("# {}\n", "Repository selection notes. ".repeat(5));
+        write_file(
+            &root.join(".worktreeinclude"),
+            &format!("{}*.env\n", comment.repeat(comments)),
+        );
         Self { _tmp: tmp, root }
     }
 }
@@ -509,6 +529,33 @@ fn bench_worktreeinclude_rule_count(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_worktreeinclude_comment_count(c: &mut Criterion) {
+    let fixtures: Vec<_> = COMMENT_SIZES
+        .iter()
+        .copied()
+        .map(|size| (size, CommentFixture::new(size)))
+        .collect();
+    let mut group = c.benchmark_group("worktreeinclude_root_only_comment_count");
+    for (comments, fixture) in &fixtures {
+        group.bench_with_input(
+            BenchmarkId::from_parameter(comments),
+            fixture,
+            |b, fixture| {
+                b.iter(|| {
+                    black_box(waft::worktreeinclude::evaluate_root_only(
+                        black_box(&fixture.root),
+                        black_box("file_00001.env"),
+                        false,
+                        false,
+                        SymlinkPolicy::Follow,
+                    ))
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
 fn bench_worktreeinclude_depth(c: &mut Criterion) {
     let positive_fixtures: Vec<_> = DEPTH_SIZES
         .iter()
@@ -880,6 +927,7 @@ criterion_group! {
     config = criterion_config();
     targets =
         bench_worktreeinclude_rule_count,
+        bench_worktreeinclude_comment_count,
         bench_worktreeinclude_depth,
         bench_candidate_enumeration,
         bench_validation,

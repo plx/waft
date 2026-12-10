@@ -11,6 +11,10 @@
 //!   skipped iff it is blank after trimming trailing whitespace or its first
 //!   column is `#`; the recorded text is the line without trailing
 //!   whitespace.
+//! - [`rule_line_skipped_undecoded`]: the pre-check `build_file_match_context`
+//!   makes on a line's UTF-8 bytes before decoding its characters, so
+//!   comment and empty lines are dropped without building a character
+//!   buffer: the line is empty or its first byte is `#`.
 //! - [`last_line_with_text`]: the provenance lookup of `glob_line_info`:
 //!   the last recorded line whose text equals the matched glob's original
 //!   text.
@@ -25,6 +29,14 @@
 //! - Each function returns its declarative spec (`trim_end_len`,
 //!   `spec_rule_line_pattern_len`, `spec_wt_target`); the lookup returns
 //!   the greatest matching index and `None` only when no line matches.
+//!   [`rule_line_skipped_undecoded`] returns
+//!   `spec_rule_line_skipped_undecoded`.
+//! - `theorem_byte_precheck_agrees_with_chars`: on the UTF-8 encoding of a
+//!   line (vstd's `encode_utf8`), the byte pre-check holds exactly when the
+//!   line is empty or its first character is `#`, every line it skips is one
+//!   `spec_rule_line_pattern_len` skips, and so the two-stage decision
+//!   (pre-check, then the character kernel) equals
+//!   `spec_rule_line_pattern_len`.
 //! - `theorem_wt_targets_are_literal`: a wt target comes only from a
 //!   trimmed line starting with `!`, holds no glob metacharacter, and drops
 //!   at most one `/`; comments, blank lines and positive patterns never
@@ -43,8 +55,10 @@
 //! `char::is_whitespace` (vstd's specification of it lists the Unicode
 //! White_Space code points), and `ignore_original_text` is a hand-written
 //! model of `ignore` 0.4.33's `GitignoreBuilder::add_line`, used only to
-//! state the provenance quirk. Production converts each line to its chars
-//! and builds the recorded or target `String` from the returned range.
+//! state the provenance quirk. vstd models a `&str`'s bytes as
+//! `encode_utf8` of its characters. Production passes `line.as_bytes()` to
+//! the pre-check, converts each line it does not skip to its chars, and
+//! builds the recorded or target `String` from the returned range.
 
 #[allow(unused_imports)]
 use vstd::prelude::*;
@@ -202,6 +216,55 @@ pub fn rule_line_pattern_len(line: &[char]) -> (r: Option<usize>)
     } else {
         Some(k)
     }
+}
+
+/// The pre-check made on a rule line's bytes before its characters are
+/// decoded: the line is empty or its first byte is `#`. On UTF-8 this is
+/// exactly "no characters, or `#` in the first column"
+/// (`theorem_byte_precheck_agrees_with_chars`), so every line it accepts is
+/// one [`rule_line_pattern_len`] skips.
+pub open spec fn spec_rule_line_skipped_undecoded(line: Seq<u8>) -> bool {
+    line.len() == 0 || line[0] == crate::lint::HASH
+}
+
+/// Whether a rule line, given as its UTF-8 bytes, is skipped without
+/// decoding it: it is empty or a first-column `#` comment. A line this
+/// rejects never becomes a pattern; any other line goes on to
+/// [`rule_line_pattern_len`] on its characters.
+pub fn rule_line_skipped_undecoded(line: &[u8]) -> (r: bool)
+    ensures
+        r == spec_rule_line_skipped_undecoded(line@),
+{
+    line.is_empty() || line[0] == crate::lint::HASH
+}
+
+/// The decision production makes for one rule line: the byte pre-check on
+/// the line's UTF-8 encoding, then, only for a line it does not skip,
+/// [`rule_line_pattern_len`] on the characters.
+pub open spec fn spec_two_stage_pattern_len(line: Seq<char>) -> Option<nat> {
+    if spec_rule_line_skipped_undecoded(vstd::utf8::encode_utf8(line)) {
+        None
+    } else {
+        spec_rule_line_pattern_len(line)
+    }
+}
+
+/// The byte pre-check on a line's UTF-8 encoding (vstd's `encode_utf8`, the
+/// bytes of a `&str`) holds exactly when the line has no characters or its
+/// first character is `#`. Such a line is never a pattern, so checking the
+/// bytes first changes no decision: the two-stage decision equals
+/// `spec_rule_line_pattern_len`, including the recorded length. An indented
+/// `#` (first byte whitespace) and an escaped `\#` (first byte `\`) are not
+/// skipped by the pre-check.
+pub proof fn theorem_byte_precheck_agrees_with_chars(line: Seq<char>)
+    ensures
+        spec_rule_line_skipped_undecoded(vstd::utf8::encode_utf8(line)) <==> (line.len() == 0
+            || line[0] == '#'),
+        spec_rule_line_skipped_undecoded(vstd::utf8::encode_utf8(line))
+            ==> spec_rule_line_pattern_len(line) is None,
+        spec_two_stage_pattern_len(line) == spec_rule_line_pattern_len(line),
+{
+    crate::lint::theorem_bytes_agree_with_chars(line, line);
 }
 
 /// The provenance lookup: the last recorded line whose text equals the
