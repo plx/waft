@@ -133,7 +133,7 @@ and executable lines, and the [Trust boundary](#trust-boundary) lists them.
 | [Repository-relative paths](#repository-relative-paths) | `src/path.rs` | Lexical `.` and `..` normalization; whether a path is outside, at, or inside the repository root; forbidden characters; Windows verbatim prefixes | 326 / 498 / 187 |
 | [Repository context, CLI policy and walk boundaries](#repository-context-cli-policy-and-walk-boundaries) | `src/context.rs`, `src/cli.rs`, `src/walk.rs` | Main-worktree selection; source and destination resolution and which error is reported; user-config source precedence; worktree path mapping; repository boundaries during walks; `.git` file parsing | 566 / 565 / 371 |
 | [Configuration policy](#configuration-policy) | `src/config.rs` | Setting names and values; layer precedence and profiles; TOML validation and its first error; `WAFT_*` parsing; project-config discovery boundary; user-config location | 1,046 / 1,400 / 578 |
-| [Validation, lint and list/info reports](#validation-lint-and-listinfo-reports) | `src/validate.rs`, `src/subcommands/` | Validation gate and severities; rule-file symlink handling; lint findings; `list` and `info` action labels | 666 / 462 / 440 |
+| [Validation, lint and list/info reports](#validation-lint-and-listinfo-reports) | `src/validate.rs`, `src/subcommands/` | Validation gate and severities; rule-file symlink handling; lint findings; `list` and `info` action labels | 666 / 457 / 432 |
 | [Git backend](#git-backend) | `src/git.rs` | Tracked-path lookup; parsing of Git output; backend and case-folding policy; index cache step; rule-file existence | 1,310 / 1,493 / 659 |
 | [Rule engine](#rule-engine) | `src/worktreeinclude.rs`, `src/worktreeinclude_engine.rs`, `src/policy_filter.rs`, `src/subcommands/mod.rs` | Rule-file precedence and verdicts; rule-line grammar; exclusion verdicts; which rules apply; empty-selection diagnosis | 925 / 848 / 374 |
 | [Planner](#planner) | `src/planner.rs`, `src/eligibility_groups.rs`, `src/model.rs` | Per-file plan decisions; destination classification; directory promotion; manifest ordering and deduplication; dry-run accounting and exit status | 929 / 1,006 / 646 |
@@ -658,8 +658,10 @@ specification; the `source_kind` label only against a hand-written model.
   walks visit is not proved, and `.git/info/exclude` and the global excludes
   file are opened by path, through symlinks, under every policy.
 - Lint input is `line.trim()` for each of `content.lines()`; std's `lines`
-  and `trim` and vstd's model of `&str` bytes are trusted. A property test
-  compares the warnings with a copy of the pre-kernel code.
+  and `trim` and vstd's model of `&str` bytes are trusted. The duplicate test
+  compares lines with std's slice `==`, so vstd's specification of slice
+  equality is trusted too. A property test compares the warnings with a copy
+  of the pre-kernel code.
 - Nothing changes between the observations a prediction combines, which
   `list -v` and `info` make in the same order as before; both classify with
   the planner's own `planner::classify_destination` and pass
@@ -681,8 +683,8 @@ specification; the `source_kind` label only against a hand-written model.
 - Output text, including `SkipReason::describe` for `copy --dry-run`, which
   runs parallel to the remedy flag without using it: formatting glue.
 
-**Size:** 666 spec / 462 proof / 440 exec lines, 0 trusted. By file:
-`validation.rs` 153/142/142, `lint.rs` 168/250/122, `report_view.rs`
+**Size:** 666 spec / 457 proof / 432 exec lines, 0 trusted. By file:
+`validation.rs` 153/142/142, `lint.rs` 168/245/114, `report_view.rs`
 345/70/176. Proofs also use planner,
 `selection`, `git_policy` and `policy::vocab` items counted with their areas.
 

@@ -239,28 +239,19 @@ pub fn is_dir_exclusion(line: &[u8]) -> (r: bool)
 }
 
 /// Byte equality of two slices.
+///
+/// Uses the standard library's slice equality, which compares in bulk, so
+/// long common prefixes stay cheap; vstd's specification of `==` on slices
+/// gives the result.
 fn bytes_eq(a: &[u8], b: &[u8]) -> (r: bool)
     ensures
         r == (a@ == b@),
 {
-    if a.len() != b.len() {
-        return false;
+    let r = a == b;
+    if r {
+        assert(a@ =~= b@);
     }
-    let mut i: usize = 0;
-    while i < a.len()
-        invariant
-            i <= a@.len(),
-            a@.len() == b@.len(),
-            forall|k: int| 0 <= k < i ==> a@[k] == b@[k],
-        decreases a.len() - i,
-    {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    assert(a@ =~= b@);
-    true
+    r
 }
 
 /// Whether `p` is a byte prefix of `s`.
