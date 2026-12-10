@@ -20,3 +20,6 @@ groups cover:
 - Validation of large rule files, including duplicate/shadowed-negation lint
   scans.
 - Copy planning as eligible path count and path depth grow.
+- Remaining-file subtraction in eligibility grouping on sorted lists of
+  similar size that share a 512-byte prefix, alone and as part of complete
+  grouping over real files.

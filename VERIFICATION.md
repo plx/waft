@@ -1117,6 +1117,16 @@ kernel's own failure decision.
   `theorem_outermost_covers`). If every covered path is eligible, the
   eligible paths are exactly the covered ones plus the flagged ones, with no
   overlap (`theorem_partition`). *Lemmas over those postconditions.*
+- Running time is not specified, but `uncovered`'s cost is bounded by
+  construction. It checks whether both lists are strictly increasing, one
+  comparison per adjacent pair, and if so merges them. The merge loop's
+  proved termination measure, `eligible.len() + covered.len()`, bounds its
+  iterations, and each makes at most one comparison. Production's lists come
+  from `BTreeSet<RepoRelPath>` iteration, which is byte order, so they take
+  the merge; were they not sorted, only speed would change. `cmp_bytes`, proved
+  equal to byte-lexicographic order (`lex_cmp`), skips a common prefix with
+  slice equality rather than a byte loop. *Termination measure and
+  postcondition.*
 - `tally` counts each entry exactly once, under its kind. `planning_failures`
   is `None` iff nothing failed, and otherwise `(failures, failures + copies of
   all three kinds)`. `shows_entry` shows every entry without `--quiet` and

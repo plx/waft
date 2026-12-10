@@ -62,11 +62,17 @@
 //!   the eligible files under it, so they lie under it and are eligible.
 //! * Production passes the copyable directories' keys and the covered and
 //!   eligible paths as the UTF-8 bytes of their repository-relative paths.
-//!   No ordering is assumed: the kernel checks sortedness itself before it
-//!   uses binary search and otherwise falls back to a linear scan. The check
-//!   is exact ([`is_strictly_sorted`]), so sorted input takes the binary
-//!   search; which search `member` runs affects only running time, which is
-//!   not specified (both return exact membership).
+//!   No ordering is assumed: the kernel checks sortedness itself
+//!   ([`is_strictly_sorted`], exact) before it relies on it. [`outermost`]
+//!   uses binary search on sorted input and a linear scan otherwise.
+//!   [`uncovered`] merges the two lists when both are sorted (production's
+//!   case, from `BTreeSet` iteration), which its termination measure bounds
+//!   to `eligible.len() + covered.len()` comparisons, and otherwise looks
+//!   each eligible path up as `outermost` does. Which path runs affects only
+//!   running time, which is not specified; every path returns exact
+//!   membership.
+//! * [`cmp_bytes`] finds common prefixes with slice equality, so it relies on
+//!   vstd's specification of `[u8]`'s `==`.
 //! * [`PathKey::key_bytes`] (production: `RepoRelPath`'s UTF-8 bytes) returns
 //!   the same bytes every time it is called on the same value.
 //! * `std`'s `sort_by` meets vstd's specification (a permutation, sorted by
@@ -236,14 +242,115 @@ pub proof fn lemma_lex_trans(a: Seq<u8>, b: Seq<u8>, c: Seq<u8>)
     }
 }
 
+/// Bytes `i..k` of `a` and `b` agree, so comparing from `i` is comparing
+/// from `k`.
+proof fn lemma_lex_skip(a: Seq<u8>, b: Seq<u8>, i: int, k: int)
+    requires
+        0 <= i <= k <= a.len(),
+        k <= b.len(),
+        forall|m: int| i <= m < k ==> a[m] == b[m],
+    ensures
+        lex_cmp(a.subrange(i, a.len() as int), b.subrange(i, b.len() as int)) == lex_cmp(
+            a.subrange(k, a.len() as int),
+            b.subrange(k, b.len() as int),
+        ),
+    decreases k - i,
+{
+    if i < k {
+        let sa = a.subrange(i, a.len() as int);
+        let sb = b.subrange(i, b.len() as int);
+        assert(sa[0] == a[i]);
+        assert(sb[0] == b[i]);
+        assert(sa.drop_first() =~= a.subrange(i + 1, a.len() as int));
+        assert(sb.drop_first() =~= b.subrange(i + 1, b.len() as int));
+        lemma_lex_skip(a, b, i + 1, k);
+    }
+}
+
+/// Whether bytes `i..end` of `a` and `b` agree, by one slice comparison
+/// (`memcmp`) rather than a byte loop.
+fn chunk_eq(a: &[u8], b: &[u8], i: usize, end: usize) -> (r: bool)
+    requires
+        i <= end,
+        end <= a@.len(),
+        end <= b@.len(),
+    ensures
+        r == forall|m: int| i <= m < end ==> a@[m] == b@[m],
+{
+    let ca = &a[i..end];
+    let cb = &b[i..end];
+    assert(ca@ == a@.subrange(i as int, end as int));
+    assert(cb@ == b@.subrange(i as int, end as int));
+    let r = <[u8] as PartialEq>::eq(ca, cb);
+    proof {
+        if forall|m: int| i <= m < end ==> a@[m] == b@[m] {
+            assert forall|m: int| 0 <= m < end - i implies ca@[m] == cb@[m] by {
+                assert(ca@[m] == a@[i + m]);
+                assert(cb@[m] == b@[i + m]);
+            }
+        }
+        if r {
+            assert forall|m: int| i <= m < end implies a@[m] == b@[m] by {
+                assert(ca@[m - i] == a@[m]);
+                assert(cb@[m - i] == b@[m]);
+            }
+        }
+    }
+    r
+}
+
+/// Longest run of bytes [`cmp_bytes`] leaves to its byte loop.
+const CHUNK: usize = 8;
+
 /// Compare two byte strings.
+///
+/// Neighbours in a sorted path list share long prefixes, so the common
+/// prefix is found with slice comparisons (`memcmp`) rather than a byte loop:
+/// first the whole shorter length, then halves of the remaining window,
+/// until at most `CHUNK` (8) bytes are left before the first difference. Only
+/// the running time depends on this; the result is `lex_cmp`.
 pub fn cmp_bytes(a: &[u8], b: &[u8]) -> (r: Ordering)
     ensures
         r == lex_cmp(a@, b@),
 {
+    let n = if a.len() < b.len() {
+        a.len()
+    } else {
+        b.len()
+    };
     let mut i: usize = 0;
+    let mut window: usize = n;
     assert(a@.subrange(0, a@.len() as int) == a@);
     assert(b@.subrange(0, b@.len() as int) == b@);
+    if chunk_eq(a, b, 0, n) {
+        proof {
+            lemma_lex_skip(a@, b@, 0, n as int);
+        }
+        i = n;
+        window = 0;
+    }
+    while window > CHUNK
+        invariant
+            i + window <= n,
+            n <= a@.len(),
+            n <= b@.len(),
+            lex_cmp(a@, b@) == lex_cmp(
+                a@.subrange(i as int, a@.len() as int),
+                b@.subrange(i as int, b@.len() as int),
+            ),
+        decreases window,
+    {
+        let half = window / 2;
+        if chunk_eq(a, b, i, i + half) {
+            proof {
+                lemma_lex_skip(a@, b@, i as int, i + half);
+            }
+            i += half;
+            window -= half;
+        } else {
+            window = half;
+        }
+    }
     while i < a.len() && i < b.len()
         invariant
             0 <= i <= a@.len(),
@@ -789,6 +896,11 @@ pub fn outermost(dirs: &[&[u8]]) -> (keep: Vec<bool>)
 
 /// For each eligible path, whether it is outside the covered paths: the
 /// paths that remain after the reported directories' files are taken out.
+///
+/// When both lists are strictly increasing (checked, not assumed) this is a
+/// two-cursor merge, linear in `eligible.len() + covered.len()` comparisons;
+/// otherwise each eligible path is looked up in `covered` separately. The
+/// result is the same either way; only the running time differs.
 pub fn uncovered(eligible: &[&[u8]], covered: &[&[u8]]) -> (r: Vec<bool>)
     ensures
         r@.len() == eligible@.len(),
@@ -796,6 +908,9 @@ pub fn uncovered(eligible: &[&[u8]], covered: &[&[u8]]) -> (r: Vec<bool>)
             #[trigger] r@[i] == !in_set(covered@, eligible@[i]@),
 {
     let sorted = is_strictly_sorted(covered);
+    if sorted && is_strictly_sorted(eligible) {
+        return uncovered_merge(eligible, covered);
+    }
     let mut r: Vec<bool> = Vec::new();
     let mut i: usize = 0;
     while i < eligible.len()
@@ -809,6 +924,91 @@ pub fn uncovered(eligible: &[&[u8]], covered: &[&[u8]]) -> (r: Vec<bool>)
         let is_covered = member(covered, sorted, eligible[i]);
         r.push(!is_covered);
         i += 1;
+    }
+    r
+}
+
+/// [`uncovered`] for two strictly increasing lists: a two-cursor merge that
+/// makes at most `eligible.len() + covered.len()` comparisons.
+fn uncovered_merge(eligible: &[&[u8]], covered: &[&[u8]]) -> (r: Vec<bool>)
+    requires
+        sorted_strict(eligible@),
+        sorted_strict(covered@),
+    ensures
+        r@.len() == eligible@.len(),
+        forall|i: int| 0 <= i < eligible@.len() ==>
+            #[trigger] r@[i] == !in_set(covered@, eligible@[i]@),
+{
+    let mut r: Vec<bool> = Vec::new();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < eligible.len()
+        invariant
+            i <= eligible@.len(),
+            j <= covered@.len(),
+            sorted_strict(eligible@),
+            sorted_strict(covered@),
+            r@.len() == i,
+            forall|k: int| 0 <= k < i ==> #[trigger] r@[k] == !in_set(covered@, eligible@[k]@),
+            // Every covered path the cursor has passed precedes the next
+            // eligible path.
+            i < eligible@.len() ==> forall|k: int| 0 <= k < j ==> lex_cmp(
+                (#[trigger] covered@[k])@,
+                eligible@[i as int]@,
+            ) == Ordering::Less,
+        decreases eligible.len() - i + covered.len() - j,
+    {
+        let o = if j < covered.len() {
+            cmp_bytes(covered[j], eligible[i])
+        } else {
+            Ordering::Greater
+        };
+        if matches!(o, Ordering::Less) {
+            j += 1;
+        } else {
+            let ghost e = eligible@[i as int]@;
+            proof {
+                if matches!(o, Ordering::Equal) {
+                    lemma_lex_equal(covered@[j as int]@, e);
+                    assert(in_set(covered@, e));
+                } else {
+                    // `eligible[i]` precedes `covered[j..]` and follows
+                    // `covered[..j]`, so it is none of them.
+                    assert forall|k: int| 0 <= k < covered@.len() implies (#[trigger] covered@[k])@
+                        != e by {
+                        if k < j {
+                            lemma_lex_equal(covered@[k]@, e);
+                        } else {
+                            lemma_lex_flip(covered@[j as int]@, e);
+                            if k > j {
+                                lemma_lex_trans(e, covered@[j as int]@, covered@[k]@);
+                            }
+                            lemma_lex_flip(e, covered@[k]@);
+                            lemma_lex_equal(covered@[k]@, e);
+                        }
+                    }
+                }
+            }
+            r.push(!matches!(o, Ordering::Equal));
+            if matches!(o, Ordering::Equal) {
+                j += 1;
+            }
+            i += 1;
+            proof {
+                if i < eligible@.len() {
+                    assert forall|k: int| 0 <= k < j implies lex_cmp(
+                        (#[trigger] covered@[k])@,
+                        eligible@[i as int]@,
+                    ) == Ordering::Less by {
+                        if k < j - 1 || !matches!(o, Ordering::Equal) {
+                            lemma_lex_trans(covered@[k]@, e, eligible@[i as int]@);
+                        } else {
+                            lemma_lex_equal(covered@[k]@, e);
+                        }
+                    }
+                }
+            }
+        }
     }
     r
 }

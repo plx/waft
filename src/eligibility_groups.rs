@@ -82,7 +82,9 @@ pub fn compute(
     }
 
     // Every eligible path not covered by a reported directory remains, in
-    // eligible-set order.
+    // eligible-set order. Both lists come from `BTreeSet` iteration, so they
+    // are strictly increasing in byte order and the kernel merges them in
+    // linear time; it checks that itself rather than assuming it.
     let covered_keys: Vec<&[u8]> = covered.iter().map(PathKey::key_bytes).collect();
     let eligible_keys: Vec<&[u8]> = eligible_set.iter().map(PathKey::key_bytes).collect();
     let uncovered = groups::uncovered(&eligible_keys, &covered_keys);
@@ -493,5 +495,49 @@ mod tests {
                 "{blocker:?}"
             );
         }
+    }
+
+    /// A promoted directory and a partially eligible sibling, both under a
+    /// 512-byte prefix of four valid 127-byte names, so the covered and
+    /// eligible lists are long, of similar size and share long prefixes.
+    /// The remaining files must be exactly the set difference, in order.
+    #[test]
+    fn long_prefix_tree_remaining_files_are_the_set_difference() {
+        let tmp = TempDir::new().unwrap();
+        let prefix: Vec<String> = (0..4u8)
+            .map(|d| char::from(b'a' + d).to_string().repeat(127))
+            .collect();
+        let prefix = prefix.join("/");
+        let mut eligible = Vec::new();
+        for i in 0..400 {
+            let path = format!("{prefix}/full/file-{i:05}.env");
+            write(tmp.path(), &path);
+            eligible.push(path);
+        }
+        for i in 0..50 {
+            let path = format!("{prefix}/partial/file-{i:05}.env");
+            write(tmp.path(), &path);
+            if i % 5 != 0 {
+                eligible.push(path);
+            }
+        }
+        write(tmp.path(), "top.env");
+        eligible.push("top.env".to_string());
+
+        let refs: Vec<&str> = eligible.iter().map(String::as_str).collect();
+        let groups = groups(tmp.path(), &refs);
+
+        let dirs: Vec<&str> = groups
+            .full_dirs
+            .iter()
+            .map(|dir| dir.rel_path.as_str())
+            .collect();
+        assert_eq!(dirs, [format!("{prefix}/full")]);
+        assert_eq!(groups.full_dirs[0].files.len(), 400);
+        let eligible_set: BTreeSet<RepoRelPath> = eligible.iter().map(|p| rel(p)).collect();
+        let covered: BTreeSet<RepoRelPath> = groups.full_dirs[0].files.iter().cloned().collect();
+        let difference: Vec<RepoRelPath> = eligible_set.difference(&covered).cloned().collect();
+        assert_eq!(difference.len(), 41);
+        assert_eq!(groups.remaining_files, difference);
     }
 }
