@@ -11,9 +11,9 @@ this file covers proofs.
 
 | | |
 | --- | --- |
-| Verified crate | `waft-verified` (`verified/`): 933 items verified, 0 errors, with Verus's `--no-cheating` check on the crate |
+| Verified crate | `waft-verified` (`verified/`): 935 items verified, 0 errors, with Verus's `--no-cheating` check on the crate |
 | Trusted items in that crate | None: no `assume`, `admit`, `external_body`, `assume_specification`, `uninterp` or `verus::trusted`. The proofs still rely on 17 traits production implements, one unverified `vstd` function and `vstd`'s specifications of the standard library; see [Trust boundary](#trust-boundary). |
-| Kernel size | 4,984 executable lines, with 9,317 specification and 9,022 proof lines (Verus `line_count`) |
+| Kernel size | 4,988 executable lines, with 9,335 specification and 9,026 proof lines (Verus `line_count`) |
 | Production use | Ten areas of `src/` hand their main decisions to the kernels: paths, context and CLI policy, configuration, validation and reports, the Git backend, the rule engine, planning, execution and the index lock, file checks, and publication. What stays in production is listed under [Outside the verified boundary](#outside-the-verified-boundary). |
 | Production code | 6,757 non-test, non-comment, non-blank lines in `src/` on `main` before this work, 7,290 now. The growth is glue: conversions between production and kernel types, the trait implementations, and the drivers that perform the effects the kernels request. |
 | Behavior | Identical to `main` across 2,321 end-to-end CLI invocation pairs; one reachable panic is now an existing error ([details](#behavior-and-cost)) |
@@ -135,12 +135,12 @@ and executable lines, and the [Trust boundary](#trust-boundary) lists them.
 | [Configuration policy](#configuration-policy) | `src/config.rs` | Setting names and values; layer precedence and profiles; TOML validation and its first error; `WAFT_*` parsing; project-config discovery boundary; user-config location | 1,046 / 1,400 / 578 |
 | [Validation, lint and list/info reports](#validation-lint-and-listinfo-reports) | `src/validate.rs`, `src/subcommands/` | Validation gate and severities; rule-file symlink handling; lint findings; `list` and `info` action labels | 666 / 462 / 440 |
 | [Git backend](#git-backend) | `src/git.rs` | Tracked-path lookup; parsing of Git output; backend and case-folding policy; index cache step; rule-file existence | 1,310 / 1,493 / 659 |
-| [Rule engine](#rule-engine) | `src/worktreeinclude.rs`, `src/worktreeinclude_engine.rs`, `src/policy_filter.rs`, `src/subcommands/mod.rs` | Rule-file precedence and verdicts; rule-line grammar; exclusion verdicts; which rules apply; empty-selection diagnosis | 922 / 883 / 366 |
+| [Rule engine](#rule-engine) | `src/worktreeinclude.rs`, `src/worktreeinclude_engine.rs`, `src/policy_filter.rs`, `src/subcommands/mod.rs` | Rule-file precedence and verdicts; rule-line grammar; exclusion verdicts; which rules apply; empty-selection diagnosis | 940 / 887 / 370 |
 | [Planner](#planner) | `src/planner.rs`, `src/eligibility_groups.rs`, `src/model.rs` | Per-file plan decisions; destination classification; directory promotion; manifest ordering and deduplication; dry-run accounting and exit status | 929 / 1,006 / 646 |
 | [Executor and Git index lock](#executor-and-git-index-lock) | `src/executor.rs` | Plan loop and counters; output and exit-status policy; index-lock retries; lock cleanup when a signal arrives | 1,368 / 968 / 423 |
 | [File checks: fingerprints, path components, comparison and stability](#file-checks-fingerprints-path-components-comparison-and-stability) | `src/fs.rs` | Content fingerprints; safe path walks; file comparison; stability checks; errno classification; retry and directory-creation steps | 664 / 693 / 311 (+10) |
 | [Publication protocols](#publication-protocols) | `src/fs.rs` (Unix) | No-clobber publication; which names cleanup may remove; exchange and displacement replacement with undo; permission repair; step order | 1,520 / 1,054 / 1,003 (+42) |
-| **Total** | | | **9,317 / 9,022 / 4,984 (+52)** |
+| **Total** | | | **9,335 / 9,026 / 4,988 (+52)** |
 
 A "(+n)" counts lines that hold both proof and executable code.
 
@@ -870,9 +870,12 @@ two agree and where they differ.
   in `evaluate_root_only_path` (`claude-2026-04`), both answered by
   `ContextMatchers`; reached from the Git backend's per-path candidate
   discovery (which asks about files only), `info` and `list -v`.
-- `lines::rule_line_pattern_len` in `build_file_match_context`,
-  `lines::last_line_with_text` in `glob_line_info`, `lines::wt_negation_target`
-  in `collect_wt_literal_negations`.
+- `lines::rule_line_skipped_undecoded`, then (for a line it does not skip)
+  `lines::rule_line_pattern_len`, in `rule_line_pattern_text`, which
+  `build_file_match_context` calls for each line, so comment and empty
+  lines are dropped before their characters are decoded;
+  `lines::last_line_with_text` in `glob_line_info`;
+  `lines::wt_negation_target` in `collect_wt_literal_negations`.
 - `selection::rule_file_consulted`, through the private wrapper
   `rule_file_consulted`, in `applicable_contexts` and
   `root_rule_file_is_consulted` (which `evaluate_root_only_path` and the
@@ -941,7 +944,16 @@ two agree and where they differ.
   tests production, not the model.*
 - `rule_line_pattern_len` is `None` exactly when the line starts with `#` or
   is empty once trailing `char::is_whitespace` characters are removed, else
-  the trimmed length. `last_line_with_text` returns the greatest index whose
+  the trimmed length. `rule_line_skipped_undecoded` holds exactly when the
+  line's bytes are empty or start with the byte `#`. *Postconditions.* On
+  the UTF-8 encoding of a line (vstd's `encode_utf8`), that pre-check holds
+  exactly when the line has no characters or `#` in its first column, so
+  every line it skips is one `rule_line_pattern_len` skips and the two-stage
+  decision equals `rule_line_pattern_len`'s specification, recorded length
+  included; an indented `#` and an escaped `\#` reach the character kernel
+  (`theorem_byte_precheck_agrees_with_chars`, which reuses
+  `lint::theorem_bytes_agree_with_chars`). *Lemma about the
+  specification.* `last_line_with_text` returns the greatest index whose
   text equals the glob's original text, `None` only if none does.
   `wt_negation_target` trims whitespace at both ends and returns a range
   exactly when the text starts with `!` and has no `*`, `?`, `[` or `]` after
@@ -996,9 +1008,11 @@ two agree and where they differ.
   filesystem facts they name, stably for one decision (the later read is not
   covered); the Git backend's existence walk and candidate lists are right.
 - `str::lines` splits the file, vstd's specification of
-  `char::is_whitespace` matches std's, and the `chars()` conversions and
-  range-to-`String` rebuilds are faithful; sample tests compare both grammars
-  with the replaced code. Provenance assumes `ignore` reports its
+  `char::is_whitespace` matches std's, `as_bytes()` is the UTF-8 encoding of
+  the line's characters (vstd's model of `&str` bytes), and the `chars()`
+  conversions and range-to-`String` rebuilds are faithful; sample tests
+  compare both grammars, and the two-stage production path, with the
+  replaced code, and a test counts the lines decoded. Provenance assumes `ignore` reports its
   highest-index matching glob and keeps the recorded text as
   `Glob::original`; when no recorded text equals it (a line ending in an
   escaped space, per the hand-written `ignore_original_text` model),
@@ -1031,11 +1045,11 @@ two agree and where they differ.
   `note_empty_selection`), `engine_for` dispatch and the
   `TOOLING_V1_PATTERNS` list: formatting, dispatch and data.
 
-**Size:** 922 spec / 883 proof / 366 exec lines, 0 trusted. `line_count`
+**Size:** 940 spec / 887 proof / 370 exec lines, 0 trusted. `line_count`
 does not mark the oracle contracts trusted: it counts their spec functions as
 spec and their method signatures and contract clauses mostly as exec. By
 file: `rules/precedence.rs` 316/354/133, `rules/reference.rs` 209/261/0,
-`rules/lines.rs` 126/115/65, `exclusion.rs` 74/101/28, `selection.rs`
+`rules/lines.rs` 144/119/69, `exclusion.rs` 74/101/28, `selection.rs`
 197/52/140; `rules.rs` holds only documentation and module declarations.
 
 ### Planner

@@ -36,6 +36,27 @@ struct FileMatchContext {
     line_info: Vec<(usize, String)>,
 }
 
+/// The text recorded for a rule line that becomes a pattern (the line without
+/// trailing whitespace), or `None` for a line the per-path engines skip.
+///
+/// Git only treats `#` in the first column as a comment. Leading whitespace
+/// is significant and may be part of a valid filename. The verified kernels
+/// decide: `rule_line_skipped_undecoded` drops empty and first-column `#`
+/// lines from their bytes, before any character is decoded (comments are
+/// often the bulk of a rule file, and this runs each time a matcher is
+/// built); `rule_line_pattern_len` decides the rest, including Unicode
+/// trailing whitespace, on the characters.
+fn rule_line_pattern_text(line_text: &str) -> Option<String> {
+    if lines::rule_line_skipped_undecoded(line_text.as_bytes()) {
+        return None;
+    }
+    #[cfg(test)]
+    tests::note_decoded_rule_line();
+    let chars: Vec<char> = line_text.chars().collect();
+    let pattern_len = lines::rule_line_pattern_len(&chars)?;
+    Some(chars[..pattern_len].iter().collect())
+}
+
 /// Build a [`FileMatchContext`] from a `.worktreeinclude` file's content.
 fn build_file_match_context(
     file_path: &Path,
@@ -53,12 +74,7 @@ fn build_file_match_context(
     for (line_num_0, line_text) in content.lines().enumerate() {
         let line_1based = line_num_0 + 1;
 
-        // Git only treats `#` in the first column as a comment. Leading
-        // whitespace is significant and may be part of a valid filename.
-        // The verified kernel decides whether the line is a pattern and the
-        // length of its text without trailing whitespace.
-        let chars: Vec<char> = line_text.chars().collect();
-        let Some(pattern_len) = lines::rule_line_pattern_len(&chars) else {
+        let Some(pattern_text) = rule_line_pattern_text(line_text) else {
             continue;
         };
 
@@ -66,7 +82,7 @@ fn build_file_match_context(
             .add_line(Some(file_path.to_path_buf()), line_text)
             .is_ok()
         {
-            line_info.push((line_1based, chars[..pattern_len].iter().collect()));
+            line_info.push((line_1based, pattern_text));
         }
     }
 
@@ -894,13 +910,124 @@ mod tests {
             "#",
             "x\u{2028}",
             "\u{feff}x",
+            "\\#x",
+            "  #x  ",
+            "\t#x",
+            "\u{a0}#x",
+            "#\u{a0}",
+            "# comment ",
+            "\u{e9}t\u{e9}.env\u{2003}",
+            "\u{1f600}",
         ];
         for line in samples {
             let chars: Vec<char> = line.chars().collect();
             let actual = lines::rule_line_pattern_len(&chars)
                 .map(|len| chars[..len].iter().collect::<String>());
             assert_eq!(actual, reference(line), "line {line:?}");
+            // The production path: byte pre-check, then the char kernel.
+            assert_eq!(
+                rule_line_pattern_text(line),
+                reference(line),
+                "line {line:?}"
+            );
+            // The pre-check skips exactly empty and first-column `#` lines.
+            assert_eq!(
+                lines::rule_line_skipped_undecoded(line.as_bytes()),
+                line.is_empty() || line.starts_with('#'),
+                "line {line:?}"
+            );
         }
+    }
+
+    thread_local! {
+        static DECODED_RULE_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Count one rule line decoded into characters (test builds only).
+    pub(super) fn note_decoded_rule_line() {
+        DECODED_RULE_LINES.with(|n| n.set(n.get() + 1));
+    }
+
+    fn decoded_rule_lines_while(f: impl FnOnce()) -> usize {
+        let before = DECODED_RULE_LINES.with(std::cell::Cell::get);
+        f();
+        DECODED_RULE_LINES.with(std::cell::Cell::get) - before
+    }
+
+    #[test]
+    fn comment_lines_are_not_decoded() {
+        // Work count, not time: building a matcher decodes only the lines
+        // that can become patterns, however many comments the file has.
+        let dir = setup_repo();
+        let comment = format!("# {}\n", "Repository selection notes. ".repeat(5));
+        for comments in [0usize, 64, 1_024] {
+            let content = format!(
+                "{}\n*.env\n  #indented\n\\#escaped\n",
+                comment.repeat(comments)
+            );
+            let path = dir.path().join(".worktreeinclude");
+            let mut ctx = None;
+            let decoded = decoded_rule_lines_while(|| {
+                ctx = build_file_match_context(&path, dir.path(), &content, false);
+            });
+            assert_eq!(decoded, 3, "{comments} comments");
+            let ctx = ctx.unwrap();
+            assert_eq!(
+                ctx.line_info,
+                vec![
+                    (comments + 2, "*.env".to_string()),
+                    (comments + 3, "  #indented".to_string()),
+                    (comments + 4, "\\#escaped".to_string()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn comments_blanks_and_unicode_keep_line_provenance() {
+        let dir = setup_repo();
+        fs::write(
+            dir.path().join(".worktreeinclude"),
+            "# first-column comment\n\
+             \n\
+             \u{3000}\n\
+             #*.env\n\
+             \x20#lit\n\
+             \\#hash\n\
+             \u{e9}t\u{e9}.txt\u{a0}\u{2003}\n\
+             *.env \t\n",
+        )
+        .unwrap();
+        let cases = [
+            (" #lit", 5, " #lit"),
+            ("#hash", 6, "\\#hash"),
+            ("\u{e9}t\u{e9}.txt", 7, "\u{e9}t\u{e9}.txt"),
+            ("a.env", 8, "*.env"),
+        ];
+        for (path, want_line, want_pattern) in cases {
+            for root_only in [false, true] {
+                let result = if root_only {
+                    evaluate_root_only(dir.path(), path, false, false, SymlinkPolicy::Follow)
+                } else {
+                    explain(dir.path(), path, false, false, SymlinkPolicy::Follow)
+                };
+                match result {
+                    WorktreeincludeStatus::Included { line, pattern, .. } => {
+                        assert_eq!(
+                            (line, pattern.as_str()),
+                            (want_line, want_pattern),
+                            "{path:?}"
+                        );
+                    }
+                    other => panic!("expected {path:?} Included, got {other:?}"),
+                }
+            }
+        }
+        // A first-column `#` line is a comment, not a pattern.
+        assert!(matches!(
+            explain(dir.path(), "#lit", false, false, SymlinkPolicy::Follow),
+            WorktreeincludeStatus::NoMatch
+        ));
     }
 
     #[test]

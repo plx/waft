@@ -14,6 +14,8 @@ Criterion writes detailed reports under `target/criterion/`. The benchmark
 groups cover:
 
 - `.worktreeinclude` explanation as rule count grows.
+- Root-only `.worktreeinclude` evaluation as the number of comment lines
+  before one active rule grows (comments are skipped before decoding).
 - `.worktreeinclude` explanation as nested rule depth grows.
 - A negation-heavy nested case that exercises ancestor checks.
 - Default gix candidate enumeration as file count grows.
