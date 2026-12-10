@@ -25,6 +25,7 @@ const VALIDATION_SIZES: &[usize] = &[64, 256, 1_024];
 const NEGATION_SIZES: &[usize] = &[10_000, 30_000, 100_000];
 const PLANNER_SIZES: &[usize] = &[128, 512, 2_048, 8_192];
 const WORKTREE_SIZES: &[usize] = &[100, 1_000, 5_000, 10_000];
+const LONG_PREFIX_TREE_SIZES: &[usize] = &[1_024, 4_096, 16_384];
 
 fn criterion_config() -> Criterion {
     Criterion::default()
@@ -922,6 +923,73 @@ fn bench_context_resolution(c: &mut Criterion) {
     group.finish();
 }
 
+/// A 512-byte relative directory made of four valid 127-byte names, so
+/// neighbouring paths under it share at least 512 bytes.
+fn long_prefix_dir() -> String {
+    (0..4u8)
+        .map(|d| char::from(b'a' + d).to_string().repeat(127))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+struct LongPrefixTreeFixture {
+    _tmp: TempDir,
+    root: PathBuf,
+    eligible: Vec<RepoRelPath>,
+}
+
+impl LongPrefixTreeFixture {
+    fn new(files: usize) -> Self {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let dir = long_prefix_dir();
+        fs::create_dir_all(root.join(&dir)).unwrap();
+        let mut eligible = Vec::with_capacity(files);
+        for i in 0..files {
+            let rel = format!("{dir}/file-{i:08}.env");
+            fs::write(root.join(&rel), "").unwrap();
+            eligible.push(repo_rel(&root, &rel));
+        }
+        Self {
+            _tmp: tmp,
+            root,
+            eligible,
+        }
+    }
+}
+
+/// Complete grouping over real files under a 512-byte prefix, where the
+/// whole directory is promoted and every eligible path is covered, so the
+/// covered and eligible sets are the same size. Linear scaling here means
+/// the remaining-file subtraction merges the sets rather than searching one
+/// per element of the other.
+fn bench_grouping_long_prefix_tree(c: &mut Criterion) {
+    let fixtures: Vec<(usize, LongPrefixTreeFixture)> = LONG_PREFIX_TREE_SIZES
+        .iter()
+        .map(|&files| (files, LongPrefixTreeFixture::new(files)))
+        .collect();
+    let mut group = c.benchmark_group("eligibility_groups_long_prefix_tree");
+    for (files, fixture) in &fixtures {
+        group.throughput(Throughput::Elements(*files as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(files), fixture, |b, fixture| {
+            b.iter_batched(
+                || fixture.eligible.clone(),
+                |eligible| {
+                    waft::eligibility_groups::compute(
+                        black_box(&fixture.root),
+                        black_box(eligible),
+                        black_box(&HashSet::new()),
+                        black_box(false),
+                    )
+                    .unwrap()
+                },
+                BatchSize::LargeInput,
+            );
+        });
+    }
+    group.finish();
+}
+
 criterion_group! {
     name = benches;
     config = criterion_config();
@@ -933,6 +1001,7 @@ criterion_group! {
         bench_validation,
         bench_planner,
         bench_checked_manifest_execution,
-        bench_context_resolution
+        bench_context_resolution,
+        bench_grouping_long_prefix_tree
 }
 criterion_main!(benches);

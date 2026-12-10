@@ -5,14 +5,20 @@
 //!
 //! `eligibility_groups::compute` walks the source tree and reports the
 //! outermost directories whose every entry is eligible, plus the eligible
-//! files outside them. Three decisions in it are made here:
+//! files outside them. Two decisions in it are made here:
 //!
 //! * [`dir_copyable`]: whether one directory is fully copyable, from what
 //!   the walk found in it ([`ChildKind`]).
 //! * [`outermost`]: which copyable directories are reported, namely those
 //!   with no copyable `'/'`-ancestor.
+//!
+//! A third is specified and proved here but computed in production:
+//!
 //! * [`uncovered`]: which eligible paths remain outside every reported
-//!   directory.
+//!   directory. Production uses `BTreeSet::difference`, a linear merge, and
+//!   checks it against this verified reference in debug builds and tests.
+//!   The reference looks each path up separately, which is simpler to prove
+//!   but O(E log C).
 //!
 //! [`sort_unique`] orders and deduplicates the path lists the planner works
 //! from (`planner::plan` and `EligibilityGroups::from_files`).

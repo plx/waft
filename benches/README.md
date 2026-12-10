@@ -25,3 +25,6 @@ groups cover:
 - Copy planning as eligible path count and path depth grow.
 - Context resolution (`resolve_context` for `copy`) as the number of listed
   worktrees grows, with an in-memory Git backend.
+- Complete eligibility grouping over real files that share a 512-byte
+  prefix, where a whole directory is promoted, so the remaining-file
+  subtraction runs on sets of the same size.

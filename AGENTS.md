@@ -30,3 +30,10 @@ its types, read the "Maintaining the proofs" section of
 `VERIFICATION.md`. Run `just check-verus` (Verus with `--no-cheating`) as well
 as the Rust checks, and update `VERIFICATION.md` when a kernel's guarantees,
 call sites or trust assumptions change.
+
+Be reasonable about performance. If calling a kernel directly regresses
+performance badly and making it fast would mean proving performance-only
+algorithms, keep the kernel as a verified reference, call the fast code
+(ideally a single standard-library operation) in production, and test the two
+against each other as described in "Tested against a verified reference" in
+`VERIFICATION.md`. Prefer a fast verified kernel when that is cheap.
