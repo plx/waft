@@ -1005,12 +1005,73 @@ mod tests {
             "x\r\ny\r\nx\r\n",
             "a/\nb/\n!b/c\n!a/c\n",
             "!\n!\n#\n\n\n",
+            // Blocks of one repeated pattern, then another.
+            "a.env\na.env\na.env\nb.env\nb.env\nb.env\na.env\n",
+            // Alternating duplicates.
+            "a\nb\na\nb\na\nb\n",
+            // Comments and blanks before and between first occurrences.
+            "# a\n\n#a\na\n  # a\na\n\nb\n# b\na\nb\n",
+            // Comment text equal to a later pattern's text.
+            "#x\n#x\nx\n#x\nx\n",
         ] {
             assert_eq!(
                 kernel_suspicious_patterns(content),
                 legacy_suspicious_patterns(content),
                 "content: {content:?}"
             );
+        }
+    }
+
+    #[test]
+    fn duplicate_warnings_name_first_occurrence_in_order() {
+        let content = "# a.env\n\na.env\nb.env\na.env\n# b.env\nb.env\na.env\n";
+        let warnings: Vec<(usize, String)> = kernel_suspicious_patterns(content);
+        assert_eq!(
+            warnings,
+            vec![
+                (
+                    5,
+                    "duplicate pattern 'a.env' (first appeared on line 3)".to_string()
+                ),
+                (
+                    7,
+                    "duplicate pattern 'b.env' (first appeared on line 4)".to_string()
+                ),
+                (
+                    8,
+                    "duplicate pattern 'a.env' (first appeared on line 3)".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// Duplicate search compares each line only with the distinct patterns
+    /// before it, so with two distinct patterns the number of comparisons is
+    /// linear in the number of lines (issue #74). For `n` copies of `a.env`
+    /// followed by `n` copies of `b.env` it is exactly `3n - 2`: one per later
+    /// `a.env`, one for the first `b.env`, two per later `b.env`. Comments
+    /// and blank lines are never compared.
+    #[test]
+    fn duplicate_search_work_is_linear_with_few_distinct_patterns() {
+        for n in [1usize, 10, 1_000, 10_000, 50_000] {
+            let mut lines: Vec<&[u8]> = Vec::with_capacity(2 * n + 2);
+            lines.push(b"# a.env");
+            lines.extend(std::iter::repeat_n(b"a.env".as_slice(), n));
+            lines.push(b"");
+            lines.extend(std::iter::repeat_n(b"b.env".as_slice(), n));
+            let (verdicts, probes) = waft_verified::lint::lint_lines_counting_probes(&lines);
+            assert_eq!(probes, 3 * n - 2, "n = {n}");
+            assert_eq!(verdicts, waft_verified::lint::lint_lines(&lines));
+            for (i, verdict) in verdicts.iter().enumerate() {
+                let expected = match i {
+                    0 | 1 => None,
+                    i if i <= n => Some(1),
+                    i if i == n + 1 || i == n + 2 => None,
+                    _ => Some(n + 2),
+                };
+                assert_eq!(verdict.duplicate_of, expected, "n = {n}, line {i}");
+                assert_eq!(verdict.shadowed_by, None);
+            }
         }
     }
 

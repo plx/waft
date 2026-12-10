@@ -20,6 +20,7 @@ const SMALL_SIZES: &[usize] = &[128, 512, 2_048];
 const RULE_SIZES: &[usize] = &[16, 64, 256, 1_024];
 const DEPTH_SIZES: &[usize] = &[4, 16, 64, 128];
 const VALIDATION_SIZES: &[usize] = &[64, 256, 1_024];
+const REPEATED_PATTERN_SIZES: &[usize] = &[1_024, 4_096, 16_384];
 const PLANNER_SIZES: &[usize] = &[128, 512, 2_048, 8_192];
 
 fn criterion_config() -> Criterion {
@@ -155,6 +156,14 @@ impl ValidationFixture {
         Self::with_worktreeinclude(content)
     }
 
+    /// `lines / 2` copies of one pattern followed by `lines / 2` copies of
+    /// another: two distinct patterns however many lines (issue #74).
+    fn two_repeated_patterns(lines: usize) -> Self {
+        let mut content = "a.env\n".repeat(lines / 2);
+        content.push_str(&"b.env\n".repeat(lines / 2));
+        Self::with_worktreeinclude(content)
+    }
+
     fn shadowed_negations(patterns: usize) -> Self {
         let mut content = String::new();
         for i in 0..patterns {
@@ -202,7 +211,8 @@ impl GitBackend for NoConfigGit {
     }
 
     fn gitlinks(&self, _source_root: &Path) -> WaftResult<HashSet<String>> {
-        unreachable!("validation benchmark only reads config")
+        // Validation's rule-file walk asks for gitlinks; the fixtures have none.
+        Ok(HashSet::new())
     }
 
     fn check_ignore(
@@ -614,6 +624,26 @@ fn bench_validation(c: &mut Criterion) {
         );
     }
     shadowed.finish();
+
+    let repeated_fixtures: Vec<_> = REPEATED_PATTERN_SIZES
+        .iter()
+        .copied()
+        .map(|lines| (lines, ValidationFixture::two_repeated_patterns(lines)))
+        .collect();
+    let mut repeated = c.benchmark_group("validate_two_repeated_patterns_line_count");
+    for (lines, fixture) in &repeated_fixtures {
+        repeated.throughput(Throughput::Elements(*lines as u64));
+        repeated.bench_with_input(BenchmarkId::from_parameter(lines), fixture, |b, fixture| {
+            b.iter(|| {
+                black_box(waft::validate::validate(
+                    black_box(&fixture.ctx),
+                    &git,
+                    SymlinkPolicy::Follow,
+                ))
+            });
+        });
+    }
+    repeated.finish();
 }
 
 fn bench_planner(c: &mut Criterion) {

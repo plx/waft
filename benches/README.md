@@ -18,5 +18,6 @@ groups cover:
 - A negation-heavy nested case that exercises ancestor checks.
 - Default gix candidate enumeration as file count grows.
 - Validation of large rule files, including duplicate/shadowed-negation lint
-  scans.
+  scans and long runs of a few repeated patterns, whose duplicate search
+  should stay linear in the line count.
 - Copy planning as eligible path count and path depth grow.
