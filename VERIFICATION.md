@@ -622,6 +622,17 @@ specification; the `source_kind` label only against a hand-written model.
   (`theorem_bytes_agree_with_chars`). *Lemmas about the specification.* The
   kernel mirrors the existing heuristic: every test is made on the line
   production trimmed at both ends, and the shadow test is a byte-prefix test.
+- The duplicate search compares each line only with an index of distinct
+  patterns, as the pre-kernel `seen_patterns` did: the loop invariant
+  `spec_first_occurrences` says every entry is the first occurrence of a line
+  that is not blank or a comment, and every such earlier line has an entry
+  with the same text. That invariant is what proves the least-earlier-copy
+  verdict above, and the search for one line compares at most as many
+  entries as the index holds. *Postcondition of the private
+  `first_occurrence_of`; loop invariant and lemmas in
+  `lint_lines_counting_probes`, which `lint_lines` wraps.* The total comparison count it returns is not in
+  its postcondition; a unit test checks it is exactly `3n - 2` for `n` copies
+  of one pattern followed by `n` of another.
 - For every `planner::entry::EntryWorld` and both flags, the table
   `spec_plan_outcome` is `planner::entry::plan_entry_spec`'s outcome up to
   the kind of copy or failure (`theorem_model_is_planner`). For a regular

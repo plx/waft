@@ -42,6 +42,16 @@
 //! - `theorem_escaped_bang_is_not_negation`: a line starting with `\!` is
 //!   never a negation. This is why the old `!trimmed.starts_with("\\!")`
 //!   test was dead code and was dropped.
+//! - The duplicate search keeps an index of distinct patterns
+//!   (`spec_first_occurrences`): the first occurrence of each pattern that
+//!   is not blank or a comment, and nothing else. Each line is compared only
+//!   with those entries, so with few distinct patterns the search is linear
+//!   in the number of lines; the index's invariant is what proves the
+//!   least-earlier-copy verdict above (`lemma_first_occurrences_keep`,
+//!   `lemma_first_occurrences_push`). The search for one line proves it
+//!   compared at most as many entries as the index holds;
+//!   [`lint_lines_counting_probes`] returns the total, which tests use to
+//!   check the linear bound (the total itself is not in its postcondition).
 //! - The exec predicates [`is_blank_or_comment`], [`is_negation`] and
 //!   [`is_dir_exclusion`] equal their specifications.
 //! - `theorem_bytes_agree_with_chars`: on the UTF-8 encoding of any
@@ -280,36 +290,180 @@ fn is_prefix(p: &[u8], s: &[u8]) -> (r: bool)
     true
 }
 
-/// The least `j < i` whose line equals line `i`, if any.
-fn first_earlier_copy(lines: &[&[u8]], i: usize) -> (r: Option<usize>)
+/// `firsts` indexes the distinct patterns among lines `0..i`: every entry is
+/// the first occurrence of a line that is not blank or a comment, and every
+/// such line before `i` has a copy among the entries. Duplicates and comments
+/// are never entries, so a run of one repeated pattern adds one entry.
+#[verifier::opaque]
+pub open spec fn spec_first_occurrences(v: Seq<Seq<u8>>, firsts: Seq<usize>, i: int) -> bool {
+    &&& 0 <= i <= v.len()
+    &&& forall|m: int|
+        0 <= m < firsts.len() ==> spec_is_first_occurrence(v, #[trigger] firsts[m] as int, i)
+    &&& forall|k: int|
+        0 <= k < i && !spec_blank_or_comment(v[k]) ==> #[trigger] spec_has_entry(v, firsts, k)
+}
+
+/// Line `j`, before `i`, is not blank or a comment and has no earlier copy.
+pub open spec fn spec_is_first_occurrence(v: Seq<Seq<u8>>, j: int, i: int) -> bool {
+    &&& 0 <= j < i
+    &&& !spec_blank_or_comment(v[j])
+    &&& forall|k: int| !#[trigger] spec_earlier_copy(v, j, k)
+}
+
+/// Some entry of `firsts` has the same text as line `k`.
+pub open spec fn spec_has_entry(v: Seq<Seq<u8>>, firsts: Seq<usize>, k: int) -> bool {
+    exists|m: int| 0 <= m < firsts.len() && v[#[trigger] firsts[m] as int] == v[k]
+}
+
+/// The duplicate verdict for active line `i`, found among the distinct
+/// patterns `firsts` of the lines before it. Also returns how many entries it
+/// compared line `i` with: at most `firsts.len()`.
+fn first_occurrence_of(lines: &[&[u8]], firsts: &[usize], i: usize) -> (r: (Option<usize>, usize))
     requires
         i < lines@.len(),
+        !spec_blank_or_comment(lines@[i as int]@),
+        spec_first_occurrences(spec_views(lines@), firsts@, i as int),
     ensures
-        match r {
-            Some(j) => spec_earlier_copy(spec_views(lines@), i as int, j as int) && forall|k: int|
-                0 <= k < j ==> !#[trigger] spec_earlier_copy(spec_views(lines@), i as int, k),
-            None => forall|j: int| !#[trigger] spec_earlier_copy(spec_views(lines@), i as int, j),
-        },
+        spec_duplicate_verdict(spec_views(lines@), i as int, r.0),
+        r.1 <= firsts@.len(),
 {
     let ghost v = spec_views(lines@);
+    reveal(spec_first_occurrences);
     let cur = lines[i];
-    let mut j: usize = 0;
-    while j < i
+    assert(cur@ == v[i as int]);
+    let mut m: usize = 0;
+    while m < firsts.len()
         invariant
-            j <= i,
+            m <= firsts@.len(),
             i < lines@.len(),
             v == spec_views(lines@),
             cur@ == v[i as int],
-            forall|k: int| 0 <= k < j ==> !#[trigger] spec_earlier_copy(v, i as int, k),
-        decreases i - j,
+            !spec_blank_or_comment(v[i as int]),
+            forall|q: int|
+                0 <= q < firsts@.len() ==> spec_is_first_occurrence(
+                    v,
+                    #[trigger] firsts@[q] as int,
+                    i as int,
+                ),
+            forall|q: int| 0 <= q < m ==> v[#[trigger] firsts@[q] as int] != v[i as int],
+        decreases firsts.len() - m,
     {
+        let j = firsts[m];
+        assert(spec_is_first_occurrence(v, firsts@[m as int] as int, i as int));
         assert(lines@[j as int]@ == v[j as int]);
         if bytes_eq(lines[j], cur) {
-            return Some(j);
+            assert(spec_earlier_copy(v, i as int, j as int));
+            assert forall|k: int| 0 <= k < j implies !#[trigger] spec_earlier_copy(
+                v,
+                i as int,
+                k,
+            ) by {
+                assert(!spec_earlier_copy(v, j as int, k));
+            }
+            return (Some(j), m + 1);
         }
-        j += 1;
+        m += 1;
     }
-    None
+    assert forall|j: int| !#[trigger] spec_earlier_copy(v, i as int, j) by {
+        if spec_earlier_copy(v, i as int, j) {
+            assert(!spec_blank_or_comment(v[j]));
+            assert(spec_has_entry(v, firsts@, j));
+            let q = choose|q: int|
+                0 <= q < firsts@.len() && v[#[trigger] firsts@[q] as int] == v[j];
+            assert(v[firsts@[q] as int] != v[i as int]);
+        }
+    }
+    (None, m)
+}
+
+/// Before the first line, the empty index is complete.
+proof fn lemma_first_occurrences_empty(v: Seq<Seq<u8>>)
+    ensures
+        spec_first_occurrences(v, Seq::<usize>::empty(), 0),
+{
+    reveal(spec_first_occurrences);
+}
+
+/// A blank or comment line, or a line with an earlier copy, leaves the
+/// distinct-pattern index unchanged when the scan moves past it.
+proof fn lemma_first_occurrences_keep(
+    v: Seq<Seq<u8>>,
+    firsts: Seq<usize>,
+    i: int,
+    dup: Option<usize>,
+)
+    requires
+        0 <= i < v.len(),
+        spec_first_occurrences(v, firsts, i),
+        spec_duplicate_verdict(v, i, dup),
+        spec_blank_or_comment(v[i]) || dup is Some,
+    ensures
+        spec_first_occurrences(v, firsts, i + 1),
+{
+    reveal(spec_first_occurrences);
+    assert forall|m: int| 0 <= m < firsts.len() implies spec_is_first_occurrence(
+        v,
+        #[trigger] firsts[m] as int,
+        i + 1,
+    ) by {
+        assert(spec_is_first_occurrence(v, firsts[m] as int, i));
+    }
+    assert forall|k: int|
+        0 <= k < i + 1 && !spec_blank_or_comment(v[k]) implies #[trigger] spec_has_entry(
+            v,
+            firsts,
+            k,
+        ) by {
+        if k == i {
+            let j = dup->Some_0 as int;
+            assert(spec_earlier_copy(v, i, j));
+            assert(spec_has_entry(v, firsts, j));
+            let m = choose|m: int| 0 <= m < firsts.len() && v[#[trigger] firsts[m] as int] == v[j];
+            assert(v[firsts[m] as int] == v[k]);
+        }
+    }
+}
+
+/// A line that is not blank or a comment and has no earlier copy is a new
+/// distinct pattern: appending it keeps the index complete.
+proof fn lemma_first_occurrences_push(v: Seq<Seq<u8>>, firsts: Seq<usize>, i: int)
+    requires
+        0 <= i < v.len(),
+        i <= usize::MAX,
+        spec_first_occurrences(v, firsts, i),
+        spec_duplicate_verdict(v, i, None),
+        !spec_blank_or_comment(v[i]),
+    ensures
+        spec_first_occurrences(v, firsts.push(i as usize), i + 1),
+{
+    reveal(spec_first_occurrences);
+    let f = firsts.push(i as usize);
+    assert(f[firsts.len() as int] == i as usize);
+    assert forall|m: int| 0 <= m < f.len() implies spec_is_first_occurrence(
+        v,
+        #[trigger] f[m] as int,
+        i + 1,
+    ) by {
+        if m < firsts.len() {
+            assert(f[m] == firsts[m]);
+            assert(spec_is_first_occurrence(v, firsts[m] as int, i));
+        }
+    }
+    assert forall|k: int|
+        0 <= k < i + 1 && !spec_blank_or_comment(v[k]) implies #[trigger] spec_has_entry(
+            v,
+            f,
+            k,
+        ) by {
+        if k == i {
+            assert(v[f[firsts.len() as int] as int] == v[k]);
+        } else {
+            assert(spec_has_entry(v, firsts, k));
+            let m = choose|m: int| 0 <= m < firsts.len() && v[#[trigger] firsts[m] as int] == v[k];
+            assert(f[m] == firsts[m]);
+            assert(v[f[m] as int] == v[k]);
+        }
+    }
 }
 
 /// `dirs` lists, in increasing order, exactly the indices of the literal
@@ -405,17 +559,37 @@ pub fn lint_lines(lines: &[&[u8]]) -> (out: Vec<LineLint>)
     ensures
         spec_lint_ok(spec_views(lines@), out@),
 {
+    lint_lines_counting_probes(lines).0
+}
+
+/// [`lint_lines`], also returning how many earlier distinct patterns the
+/// duplicate search compared lines with (saturating at `usize::MAX`).
+///
+/// Each line is compared with at most the number of distinct patterns before
+/// it, so with a fixed number of distinct patterns the count grows linearly
+/// with the number of lines. Tests and benchmarks use it to check that.
+pub fn lint_lines_counting_probes(lines: &[&[u8]]) -> (r: (Vec<LineLint>, usize))
+    ensures
+        spec_lint_ok(spec_views(lines@), r.0@),
+{
     let ghost v = spec_views(lines@);
     let mut out: Vec<LineLint> = Vec::new();
     // Indices of the literal directory exclusions seen so far, in order.
     let mut dirs: Vec<usize> = Vec::new();
+    // Duplicate search: the first occurrence of each distinct active pattern.
+    let mut firsts: Vec<usize> = Vec::new();
+    let mut probes: usize = 0;
     let mut i: usize = 0;
+    proof {
+        lemma_first_occurrences_empty(v);
+    }
     while i < lines.len()
         invariant
             i <= lines@.len(),
             v == spec_views(lines@),
             out@.len() == i,
             spec_dir_index(v, dirs@, i as int),
+            spec_first_occurrences(v, firsts@, i as int),
             forall|k: int| 0 <= k < i ==> spec_duplicate_verdict(v, k, #[trigger] out@[k].duplicate_of),
             forall|k: int| 0 <= k < i ==> spec_shadow_verdict(v, k, #[trigger] out@[k].shadowed_by),
         decreases lines.len() - i,
@@ -423,9 +597,28 @@ pub fn lint_lines(lines: &[&[u8]]) -> (out: Vec<LineLint>)
         let line = lines[i];
         assert(line@ == v[i as int]);
         let duplicate_of = if is_blank_or_comment(line) {
+            proof {
+                lemma_first_occurrences_keep(v, firsts@, i as int, None);
+            }
             None
         } else {
-            first_earlier_copy(lines, i)
+            let (found, compared) = first_occurrence_of(lines, firsts.as_slice(), i);
+            probes = if compared <= usize::MAX - probes {
+                probes + compared
+            } else {
+                usize::MAX
+            };
+            if found.is_some() {
+                proof {
+                    lemma_first_occurrences_keep(v, firsts@, i as int, found);
+                }
+            } else {
+                proof {
+                    lemma_first_occurrences_push(v, firsts@, i as int);
+                }
+                firsts.push(i);
+            }
+            found
         };
         let shadowed_by = if is_negation(line) {
             let body = &line[1..];
@@ -455,7 +648,7 @@ pub fn lint_lines(lines: &[&[u8]]) -> (out: Vec<LineLint>)
         out.push(LineLint { duplicate_of, shadowed_by });
         i += 1;
     }
-    out
+    (out, probes)
 }
 
 /// `out` holds exactly one verdict per line and every verdict meets its

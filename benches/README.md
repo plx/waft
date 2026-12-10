@@ -21,8 +21,9 @@ groups cover:
 - Default gix candidate enumeration as file count grows.
 - Validation of large rule files, including duplicate/shadowed-negation lint
   scans, 10,000 to 100,000 repeated negations with no literal directory
-  exclusion, whose shadow check should cost nothing, and distinct patterns
-  that share a long directory prefix.
+  exclusion, whose shadow check should cost nothing, distinct patterns that
+  share a long directory prefix, and long runs of a few repeated patterns,
+  whose duplicate search should stay linear in the line count.
 - Duplicate detection in the verified linter as the shared prefix of distinct
   patterns grows (`lint_common_prefix_length`), which isolates the cost of
   pattern equality.

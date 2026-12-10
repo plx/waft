@@ -23,6 +23,7 @@ const COMMENT_SIZES: &[usize] = &[0, 64, 1_024];
 const DEPTH_SIZES: &[usize] = &[4, 16, 64, 128];
 const VALIDATION_SIZES: &[usize] = &[64, 256, 1_024];
 const NEGATION_SIZES: &[usize] = &[10_000, 30_000, 100_000];
+const REPEATED_PATTERN_SIZES: &[usize] = &[1_024, 4_096, 16_384];
 const PLANNER_SIZES: &[usize] = &[128, 512, 2_048, 8_192];
 const WORKTREE_SIZES: &[usize] = &[100, 1_000, 5_000, 10_000];
 const LONG_PREFIX_TREE_SIZES: &[usize] = &[1_024, 4_096, 16_384];
@@ -182,6 +183,14 @@ impl ValidationFixture {
         for i in 0..patterns {
             content.push_str(&format!("path_{i:05}/file.env\n"));
         }
+        Self::with_worktreeinclude(content)
+    }
+
+    /// `lines / 2` copies of one pattern followed by `lines / 2` copies of
+    /// another: two distinct patterns however many lines (issue #74).
+    fn two_repeated_patterns(lines: usize) -> Self {
+        let mut content = "a.env\n".repeat(lines / 2);
+        content.push_str(&"b.env\n".repeat(lines / 2));
         Self::with_worktreeinclude(content)
     }
 
@@ -727,6 +736,26 @@ fn bench_validation(c: &mut Criterion) {
         });
     }
     negations.finish();
+
+    let repeated_fixtures: Vec<_> = REPEATED_PATTERN_SIZES
+        .iter()
+        .copied()
+        .map(|lines| (lines, ValidationFixture::two_repeated_patterns(lines)))
+        .collect();
+    let mut repeated = c.benchmark_group("validate_two_repeated_patterns_line_count");
+    for (lines, fixture) in &repeated_fixtures {
+        repeated.throughput(Throughput::Elements(*lines as u64));
+        repeated.bench_with_input(BenchmarkId::from_parameter(lines), fixture, |b, fixture| {
+            b.iter(|| {
+                black_box(waft::validate::validate(
+                    black_box(&fixture.ctx),
+                    &git,
+                    SymlinkPolicy::Follow,
+                ))
+            });
+        });
+    }
+    repeated.finish();
     let mut long_prefix = c.benchmark_group("validate_long_common_prefix_rule_count");
     for (patterns, fixture) in &long_prefix_fixtures {
         long_prefix.throughput(Throughput::Elements(*patterns as u64));
