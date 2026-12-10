@@ -48,10 +48,24 @@
 //!   with those entries, so with few distinct patterns the search is linear
 //!   in the number of lines; the index's invariant is what proves the
 //!   least-earlier-copy verdict above (`lemma_first_occurrences_keep`,
-//!   `lemma_first_occurrences_push`). The search for one line proves it
-//!   compared at most as many entries as the index holds;
-//!   [`lint_lines_counting_probes`] returns the total, which tests use to
-//!   check the linear bound (the total itself is not in its postcondition).
+//!   `lemma_first_occurrences_push`).
+//! - The shadow search keeps an index of literal directory exclusions
+//!   (`spec_dir_index`): exactly the earlier lines that are literal
+//!   directory exclusions, in increasing order. Each negation is compared
+//!   only with those entries, so a file without directory exclusions costs
+//!   the shadow search nothing however many negations it has; the index
+//!   being complete and ordered is what proves the least-shadowing-line
+//!   verdict above.
+//! - Each search proves exactly how many index entries it compared one line
+//!   with. `first_occurrence_of` compared every entry of the distinct-pattern
+//!   index when the line has no earlier copy, and otherwise the entries up to
+//!   and including the first one that is the `duplicate_of` line.
+//!   `first_shadowing_dir` compared every entry of the directory index when
+//!   nothing shadows the negation, and otherwise as many entries as the
+//!   1-based position of the `shadowed_by` line in the index.
+//!   [`lint_lines_counting_probes`] adds these counts up per search
+//!   ([`LintProbes`]); unit tests in `src/validate.rs` check the totals,
+//!   which are not in its postcondition.
 //! - The exec predicates [`is_blank_or_comment`], [`is_negation`] and
 //!   [`is_dir_exclusion`] equal their specifications.
 //! - `theorem_bytes_agree_with_chars`: on the UTF-8 encoding of any
@@ -317,7 +331,9 @@ pub open spec fn spec_has_entry(v: Seq<Seq<u8>>, firsts: Seq<usize>, k: int) -> 
 
 /// The duplicate verdict for active line `i`, found among the distinct
 /// patterns `firsts` of the lines before it. Also returns how many entries it
-/// compared line `i` with: at most `firsts.len()`.
+/// compared line `i` with, exactly: every entry when line `i` has no earlier
+/// copy, and otherwise the entries up to and including the first one that
+/// names the copy it reports.
 fn first_occurrence_of(lines: &[&[u8]], firsts: &[usize], i: usize) -> (r: (Option<usize>, usize))
     requires
         i < lines@.len(),
@@ -326,6 +342,12 @@ fn first_occurrence_of(lines: &[&[u8]], firsts: &[usize], i: usize) -> (r: (Opti
     ensures
         spec_duplicate_verdict(spec_views(lines@), i as int, r.0),
         r.1 <= firsts@.len(),
+        r.0 is None ==> r.1 == firsts@.len(),
+        r.0 matches Some(j) ==> {
+            &&& 1 <= r.1
+            &&& firsts@[r.1 - 1] == j
+            &&& forall|q: int| 0 <= q < r.1 - 1 ==> #[trigger] firsts@[q] != j
+        },
 {
     let ghost v = spec_views(lines@);
     reveal(spec_first_occurrences);
@@ -359,6 +381,11 @@ fn first_occurrence_of(lines: &[&[u8]], firsts: &[usize], i: usize) -> (r: (Opti
                 k,
             ) by {
                 assert(!spec_earlier_copy(v, j as int, k));
+            }
+            // Every entry compared before this one has other text, so none
+            // of them is `j`.
+            assert forall|q: int| 0 <= q < m implies #[trigger] firsts@[q] != j by {
+                assert(v[firsts@[q] as int] != v[i as int]);
             }
             return (Some(j), m + 1);
         }
@@ -475,27 +502,33 @@ spec fn spec_dir_index(lines: Seq<Seq<u8>>, dirs: Seq<usize>, n: int) -> bool {
     &&& forall|k: int| 0 <= k < n && spec_dir_exclusion(#[trigger] lines[k]) ==> dirs.contains(k as usize)
 }
 
-/// The least `d < i` that is a literal directory exclusion prefixing `body`.
+/// The least `d < i` that is a literal directory exclusion prefixing `body`,
+/// and how many entries of `dirs` it compared `body` with.
 ///
 /// Only the listed directory exclusions are tested, so a file without any
-/// costs nothing here however many negations it has.
+/// costs nothing here however many negations it has. The count is exact:
+/// every entry of `dirs` when nothing shadows line `i`, and otherwise the
+/// entries up to and including `d`'s, so it is `d`'s 1-based position in
+/// `dirs`.
 fn first_shadowing_dir(
     lines: &[&[u8]],
     dirs: &[usize],
     Ghost(i): Ghost<usize>,
     body: &[u8],
-) -> (r: Option<usize>)
+) -> (r: (Option<usize>, usize))
     requires
         i < lines@.len(),
         spec_dir_index(spec_views(lines@), dirs@, i as int),
         spec_negation(lines@[i as int]@),
         body@ == lines@[i as int]@.drop_first(),
     ensures
-        match r {
+        match r.0 {
             Some(d) => spec_earlier_shadow(spec_views(lines@), i as int, d as int) && forall|k: int|
                 0 <= k < d ==> !#[trigger] spec_earlier_shadow(spec_views(lines@), i as int, k),
             None => forall|d: int| !#[trigger] spec_earlier_shadow(spec_views(lines@), i as int, d),
         },
+        r.0 is None ==> r.1 == dirs@.len(),
+        r.0 matches Some(d) ==> 1 <= r.1 <= dirs@.len() && dirs@[r.1 - 1] == d,
 {
     let ghost v = spec_views(lines@);
     let mut p: usize = 0;
@@ -532,7 +565,7 @@ fn first_shadowing_dir(
                     }
                 }
             }
-            return Some(d);
+            return (Some(d), p + 1);
         }
         p += 1;
     }
@@ -546,15 +579,16 @@ fn first_shadowing_dir(
             }
         }
     }
-    None
+    (None, p)
 }
 
 /// Lint the trimmed lines of one rule file.
 ///
 /// Returns one verdict per line, in line order. Line indices are 0-based.
 /// The shadow check tests only the earlier literal directory exclusions,
-/// which this loop lists in line order as it goes, so a file without any
-/// directory exclusion pays nothing for it however many negations it has.
+/// which [`lint_lines_counting_probes`] lists in line order as it goes, so a
+/// file without any directory exclusion pays nothing for it however many
+/// negations it has.
 pub fn lint_lines(lines: &[&[u8]]) -> (out: Vec<LineLint>)
     ensures
         spec_lint_ok(spec_views(lines@), out@),
@@ -562,23 +596,41 @@ pub fn lint_lines(lines: &[&[u8]]) -> (out: Vec<LineLint>)
     lint_lines_counting_probes(lines).0
 }
 
-/// [`lint_lines`], also returning how many earlier distinct patterns the
-/// duplicate search compared lines with (saturating at `usize::MAX`).
+/// How many index entries the two searches of [`lint_lines_counting_probes`]
+/// compared lines with, each total saturating at `usize::MAX`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LintProbes {
+    /// Comparisons of a line that is not blank or a comment with an earlier
+    /// distinct pattern (the duplicate search).
+    pub duplicate: usize,
+    /// Comparisons of a negation with an earlier literal directory exclusion
+    /// (the shadow search).
+    pub shadow: usize,
+}
+
+/// [`lint_lines`], also returning how many index entries its duplicate and
+/// shadow searches compared lines with.
 ///
-/// Each line is compared with at most the number of distinct patterns before
-/// it, so with a fixed number of distinct patterns the count grows linearly
-/// with the number of lines. Tests and benchmarks use it to check that.
-pub fn lint_lines_counting_probes(lines: &[&[u8]]) -> (r: (Vec<LineLint>, usize))
+/// The duplicate search compares a line with at most the distinct patterns
+/// before it, and the shadow search compares a negation with at most the
+/// literal directory exclusions before it, so with a fixed number of
+/// distinct patterns and directory exclusions both totals grow linearly with
+/// the number of lines, and a file without directory exclusions costs the
+/// shadow search nothing. Each search proves the exact number of entries it
+/// compared for one line; this function adds them up, and unit tests in
+/// `src/validate.rs` check the totals. The totals are not in its
+/// postcondition.
+pub fn lint_lines_counting_probes(lines: &[&[u8]]) -> (r: (Vec<LineLint>, LintProbes))
     ensures
         spec_lint_ok(spec_views(lines@), r.0@),
 {
     let ghost v = spec_views(lines@);
     let mut out: Vec<LineLint> = Vec::new();
-    // Indices of the literal directory exclusions seen so far, in order.
+    // Shadow search: the literal directory exclusions seen so far, in order.
     let mut dirs: Vec<usize> = Vec::new();
     // Duplicate search: the first occurrence of each distinct active pattern.
     let mut firsts: Vec<usize> = Vec::new();
-    let mut probes: usize = 0;
+    let mut probes = LintProbes { duplicate: 0, shadow: 0 };
     let mut i: usize = 0;
     proof {
         lemma_first_occurrences_empty(v);
@@ -603,11 +655,7 @@ pub fn lint_lines_counting_probes(lines: &[&[u8]]) -> (r: (Vec<LineLint>, usize)
             None
         } else {
             let (found, compared) = first_occurrence_of(lines, firsts.as_slice(), i);
-            probes = if compared <= usize::MAX - probes {
-                probes + compared
-            } else {
-                usize::MAX
-            };
+            probes.duplicate = probes.duplicate.saturating_add(compared);
             if found.is_some() {
                 proof {
                     lemma_first_occurrences_keep(v, firsts@, i as int, found);
@@ -623,7 +671,9 @@ pub fn lint_lines_counting_probes(lines: &[&[u8]]) -> (r: (Vec<LineLint>, usize)
         let shadowed_by = if is_negation(line) {
             let body = &line[1..];
             assert(body@ =~= line@.drop_first());
-            first_shadowing_dir(lines, dirs.as_slice(), Ghost(i), body)
+            let (found, compared) = first_shadowing_dir(lines, dirs.as_slice(), Ghost(i), body);
+            probes.shadow = probes.shadow.saturating_add(compared);
+            found
         } else {
             None
         };

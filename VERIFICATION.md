@@ -11,9 +11,9 @@ this file covers proofs.
 
 | | |
 | --- | --- |
-| Verified crate | `waft-verified` (`verified/`): 939 items verified, 0 errors, with Verus's `--no-cheating` check on the crate |
+| Verified crate | `waft-verified` (`verified/`): 940 items verified, 0 errors, with Verus's `--no-cheating` check on the crate |
 | Trusted items in that crate | None: no `assume`, `admit`, `external_body`, `assume_specification`, `uninterp` or `verus::trusted`. The proofs still rely on 17 traits production implements, one unverified `vstd` function and `vstd`'s specifications of the standard library; see [Trust boundary](#trust-boundary). |
-| Kernel size | 5,011 executable lines, with 9,376 specification and 9,131 proof lines (Verus `line_count`) |
+| Kernel size | 5,014 executable lines, with 9,384 specification and 9,134 proof lines (Verus `line_count`) |
 | Production use | Ten areas of `src/` hand their main decisions to the kernels: paths, context and CLI policy, configuration, validation and reports, the Git backend, the rule engine, planning, execution and the index lock, file checks, and publication. What stays in production is listed under [Outside the verified boundary](#outside-the-verified-boundary). |
 | Production code | 6,757 non-test, non-comment, non-blank lines in `src/` on `main` before this work, 7,397 now. The growth is glue: conversions between production and kernel types, the trait implementations, and the drivers that perform the effects the kernels request. |
 | Behavior | Identical to `main` across 2,321 end-to-end CLI invocation pairs; one reachable panic is now an existing error, and a later security fix changed exclusion verdicts on both ([details](#behavior-and-cost)) |
@@ -133,14 +133,14 @@ and executable lines, and the [Trust boundary](#trust-boundary) lists them.
 | [Repository-relative paths](#repository-relative-paths) | `src/path.rs` | Lexical `.` and `..` normalization; whether a path is outside, at, or inside the repository root; forbidden characters; Windows verbatim prefixes | 326 / 498 / 187 |
 | [Repository context, CLI policy and walk boundaries](#repository-context-cli-policy-and-walk-boundaries) | `src/context.rs`, `src/cli.rs`, `src/walk.rs` | Main-worktree selection; source and destination resolution and which error is reported; user-config source precedence; worktree path mapping; repository boundaries during walks; `.git` file parsing | 566 / 565 / 371 |
 | [Configuration policy](#configuration-policy) | `src/config.rs` | Setting names and values; layer precedence and profiles; TOML validation and its first error; `WAFT_*` parsing; project-config discovery boundary; user-config location | 1,046 / 1,400 / 578 |
-| [Validation, lint and list/info reports](#validation-lint-and-listinfo-reports) | `src/validate.rs`, `src/subcommands/` | Validation gate and severities; rule-file symlink handling; lint findings; `list` and `info` action labels | 704 / 602 / 455 (+1) |
+| [Validation, lint and list/info reports](#validation-lint-and-listinfo-reports) | `src/validate.rs`, `src/subcommands/` | Validation gate and severities; rule-file symlink handling; lint findings; `list` and `info` action labels | 712 / 605 / 458 (+1) |
 | [Git backend](#git-backend) | `src/git.rs` | Tracked-path lookup; parsing of Git output; backend and case-folding policy; index cache step; rule-file existence | 1,310 / 1,493 / 659 |
 | [Rule engine](#rule-engine) | `src/worktreeinclude.rs`, `src/worktreeinclude_engine.rs`, `src/policy_filter.rs`, `src/subcommands/mod.rs` | Rule-file precedence and verdicts; rule-line grammar; exclusion verdicts; which rules apply; empty-selection diagnosis | 943 / 852 / 378 |
 | [Planner](#planner) | `src/planner.rs`, `src/eligibility_groups.rs`, `src/model.rs` | Per-file plan decisions; destination classification; directory promotion; manifest ordering and deduplication; dry-run accounting and exit status | 929 / 1,006 / 646 |
 | [Executor and Git index lock](#executor-and-git-index-lock) | `src/executor.rs` | Plan loop and counters; output and exit-status policy; index-lock retries; lock cleanup when a signal arrives | 1,368 / 968 / 423 |
 | [File checks: fingerprints, path components, comparison and stability](#file-checks-fingerprints-path-components-comparison-and-stability) | `src/fs.rs` | Content fingerprints; safe path walks; file comparison; stability checks; errno classification; retry and directory-creation steps | 664 / 693 / 311 (+10) |
 | [Publication protocols](#publication-protocols) | `src/fs.rs` (Unix) | No-clobber publication; which names cleanup may remove; exchange and displacement replacement with undo; permission repair; step order | 1,520 / 1,054 / 1,003 (+42) |
-| **Total** | | | **9,376 / 9,131 / 5,011 (+53)** |
+| **Total** | | | **9,384 / 9,134 / 5,014 (+53)** |
 
 A "(+n)" counts lines that hold both proof and executable code.
 
@@ -626,13 +626,26 @@ specification; the `source_kind` label only against a hand-written model.
   patterns, as the pre-kernel `seen_patterns` did: the loop invariant
   `spec_first_occurrences` says every entry is the first occurrence of a line
   that is not blank or a comment, and every such earlier line has an entry
-  with the same text. That invariant is what proves the least-earlier-copy
-  verdict above, and the search for one line compares at most as many
-  entries as the index holds. *Postcondition of the private
-  `first_occurrence_of`; loop invariant and lemmas in
-  `lint_lines_counting_probes`, which `lint_lines` wraps.* The total comparison count it returns is not in
-  its postcondition; a unit test checks it is exactly `3n - 2` for `n` copies
-  of one pattern followed by `n` of another.
+  with the same text. The shadow search compares each negation only with an
+  index of literal directory exclusions, as the pre-kernel `dir_exclusions`
+  did: the loop invariant `spec_dir_index` says the index lists exactly the
+  earlier literal directory exclusions, in increasing order. These
+  invariants are what prove the least-earlier-line verdicts above. Each
+  search also returns exactly how many index entries it compared one line
+  with: every entry when it finds no earlier line, and otherwise the entries
+  up to and including the first one that is the line it reports (for the
+  shadow search, that line's 1-based position in its index). *Postconditions
+  of the private `first_occurrence_of` and `first_shadowing_dir`; loop
+  invariants and lemmas in `lint_lines_counting_probes`, which `lint_lines`
+  wraps.* The two totals `lint_lines_counting_probes` returns (`LintProbes`)
+  add up those counts and are not in its postcondition. Unit tests check
+  them exactly: `3n - 2` duplicate comparisons for `n` copies of one pattern
+  followed by `n` of another; no shadow comparisons in files of 10,000 to
+  100,000 lines that mix negations with comments, blanks and other patterns
+  but have no literal directory exclusion (issue #70); `n * k` shadow
+  comparisons for `k` literal directory exclusions followed by `n`
+  negations that none of them prefixes; and, for a shadowed negation, the
+  position of the exclusion it names.
 - For every `planner::entry::EntryWorld` and both flags, the table
   `spec_plan_outcome` is `planner::entry::plan_entry_spec`'s outcome up to
   the kind of copy or failure (`theorem_model_is_planner`). For a regular
@@ -694,9 +707,9 @@ specification; the `source_kind` label only against a hand-written model.
 - Output text, including `SkipReason::describe` for `copy --dry-run`, which
   runs parallel to the remedy flag without using it: formatting glue.
 
-**Size:** 704 spec / 602 proof / 455 exec lines, plus 1 counted as both proof
+**Size:** 712 spec / 605 proof / 458 exec lines, plus 1 counted as both proof
 and exec, and 0 trusted. By file: `validation.rs` 153/142/142, `lint.rs`
-206/390/137, `report_view.rs` 345/70/176. Proofs also use planner,
+214/393/140, `report_view.rs` 345/70/176. Proofs also use planner,
 `selection`, `git_policy` and `policy::vocab` items counted with their areas.
 
 ### Git backend

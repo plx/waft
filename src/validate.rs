@@ -1200,7 +1200,8 @@ gen/
             lines.push(b"");
             lines.extend(std::iter::repeat_n(b"b.env".as_slice(), n));
             let (verdicts, probes) = waft_verified::lint::lint_lines_counting_probes(&lines);
-            assert_eq!(probes, 3 * n - 2, "n = {n}");
+            assert_eq!(probes.duplicate, 3 * n - 2, "n = {n}");
+            assert_eq!(probes.shadow, 0, "n = {n}");
             assert_eq!(verdicts, waft_verified::lint::lint_lines(&lines));
             for (i, verdict) in verdicts.iter().enumerate() {
                 let expected = match i {
@@ -1211,6 +1212,155 @@ gen/
                 };
                 assert_eq!(verdict.duplicate_of, expected, "n = {n}, line {i}");
                 assert_eq!(verdict.shadowed_by, None);
+            }
+        }
+    }
+
+    /// Runs the lint kernel on `content`, split and trimmed as
+    /// `check_suspicious_patterns` does, and returns its verdicts with the
+    /// number of index entries each search compared lines with. The verdicts
+    /// are checked against `lint_lines`, which production calls.
+    fn lint_with_probes(
+        content: &str,
+    ) -> (
+        Vec<waft_verified::lint::LineLint>,
+        waft_verified::lint::LintProbes,
+    ) {
+        let lines: Vec<&[u8]> = content.lines().map(|line| line.trim().as_bytes()).collect();
+        let (verdicts, probes) = waft_verified::lint::lint_lines_counting_probes(&lines);
+        assert_eq!(verdicts, waft_verified::lint::lint_lines(&lines));
+        (verdicts, probes)
+    }
+
+    /// The shadow search compares a negation only with the literal directory
+    /// exclusions before it (issue #70). Negations mixed with comments, blank
+    /// lines and ordinary patterns, none of which is a literal directory
+    /// exclusion, therefore cost it nothing however long the file is. The
+    /// cycle has 7 distinct patterns, so the duplicate search makes
+    /// `0 + 1 + ... + 6 = 21` comparisons in the first cycle and
+    /// `1 + 2 + ... + 7 = 28` in every later one.
+    #[test]
+    fn shadow_search_work_is_zero_without_directory_exclusions() {
+        // Comments, blanks, globs and negated directories: some end in `/`,
+        // none is a literal directory exclusion.
+        const CYCLE: [&str; 10] = [
+            "!keep.env",
+            "# build/",
+            "",
+            "*.log",
+            "!build/keep",
+            "build/*",
+            "  ",
+            "src/*/",
+            "!dist/",
+            "target?/",
+        ];
+        for n in [10_000usize, 30_000, 100_000] {
+            let mut content = String::with_capacity(n * 8);
+            for i in 0..n {
+                content.push_str(CYCLE[i % CYCLE.len()]);
+                content.push('\n');
+            }
+            let negations = content.lines().filter(|l| l.starts_with('!')).count();
+            assert_eq!(negations, 3 * n / CYCLE.len());
+            let (verdicts, probes) = lint_with_probes(&content);
+            assert_eq!(verdicts.len(), n);
+            assert_eq!(probes.shadow, 0, "n = {n}");
+            assert_eq!(probes.duplicate, 21 + 28 * (n / CYCLE.len() - 1), "n = {n}");
+            assert!(verdicts.iter().all(|v| v.shadowed_by.is_none()), "n = {n}");
+        }
+    }
+
+    /// A negation that no directory exclusion prefixes is compared with every
+    /// one before it, so `k` literal directory exclusions followed by `n`
+    /// such negations cost the shadow search exactly `n * k` comparisons.
+    /// The negations nearly match `dir0/`: one lacks its `/`, one continues
+    /// its name, two contain it later.
+    #[test]
+    fn shadow_search_work_is_directories_times_negations() {
+        const NEGATIONS: [&str; 4] = ["!dir0", "!dir0x/keep", "!keep/dir0/x", "!/dir0/x"];
+        for k in [1usize, 2, 7, 40] {
+            for n in [0usize, 1, 5, 1_000, 10_000] {
+                let mut content = String::new();
+                for d in 0..k {
+                    content.push_str(&format!("dir{d}/\n"));
+                }
+                for m in 0..n {
+                    content.push_str(NEGATIONS[m % NEGATIONS.len()]);
+                    content.push('\n');
+                }
+                let (verdicts, probes) = lint_with_probes(&content);
+                assert_eq!(verdicts.len(), k + n);
+                assert_eq!(probes.shadow, n * k, "k = {k}, n = {n}");
+                assert!(
+                    verdicts.iter().all(|v| v.shadowed_by.is_none()),
+                    "k = {k}, n = {n}"
+                );
+            }
+        }
+    }
+
+    /// A shadowed negation stops at the first directory exclusion that
+    /// prefixes it, so it costs that exclusion's 1-based position among the
+    /// directory exclusions before it; an unshadowed one costs all of them.
+    /// The two searches keep separate counts.
+    #[test]
+    fn shadow_search_stops_at_first_shadowing_directory() {
+        let content = "\
+a/
+# b/
+b/
+*.log
+c/
+!c/x
+!a/x
+!b/x
+!d/x
+d/
+!d/x
+!c/x
+";
+        let (verdicts, probes) = lint_with_probes(content);
+        let shadowed: Vec<Option<usize>> = verdicts.iter().map(|v| v.shadowed_by).collect();
+        assert_eq!(
+            shadowed,
+            [
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(4),
+                Some(0),
+                Some(2),
+                None,
+                None,
+                Some(9),
+                Some(4),
+            ]
+        );
+        // `!c/x` 3, `!a/x` 1, `!b/x` 2, `!d/x` 3 (all), `!d/x` 4, `!c/x` 3.
+        assert_eq!(probes.shadow, 16);
+        // The first nine patterns are each compared with every distinct
+        // pattern before them, 0 to 8; the two duplicates find their first
+        // occurrences as the 8th and the 5th distinct pattern.
+        assert_eq!(probes.duplicate, (0..=8).sum::<usize>() + 8 + 5);
+
+        // Scaled: a negation under the `d`-th of `k` directory exclusions
+        // costs `d`, whichever order the negations come in.
+        for k in [1usize, 10, 300] {
+            let dirs: String = (0..k).map(|d| format!("dir{d}/\n")).collect();
+            let forward: String = (0..k).map(|d| format!("!dir{d}/x\n")).collect();
+            let backward: String = (0..k).rev().map(|d| format!("!dir{d}/y\n")).collect();
+            let (verdicts, probes) = lint_with_probes(&format!("{dirs}{forward}{backward}"));
+            assert_eq!(probes.shadow, k * (k + 1), "k = {k}");
+            for (i, verdict) in verdicts.iter().enumerate() {
+                let expected = match i {
+                    i if i < k => None,
+                    i if i < 2 * k => Some(i - k),
+                    i => Some(3 * k - 1 - i),
+                };
+                assert_eq!(verdict.shadowed_by, expected, "k = {k}, line {i}");
             }
         }
     }
