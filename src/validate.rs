@@ -1014,6 +1014,49 @@ mod tests {
         }
     }
 
+    /// Duplicate detection on patterns that share a long prefix (issue #69):
+    /// distinct patterns that differ only in their last byte, or only in
+    /// length, are not duplicates; exact copies name the first occurrence,
+    /// after trimming, and comments, Unicode and escaped leading characters
+    /// keep their existing treatment.
+    #[test]
+    fn lint_duplicates_with_long_common_prefixes() {
+        let prefix =
+            "build/generated-artifacts/very-long-shared-component-name/other-component/cache/";
+        let content = [
+            format!("{prefix}file_00000001.tmp"),
+            format!("{prefix}file_00000002.tmp"),
+            format!("{prefix}file_00000001.tm"),
+            format!("{prefix}file_00000001.tmpx"),
+            format!("  {prefix}file_00000001.tmp\t"),
+            format!("# {prefix}file_00000001.tmp"),
+            format!("# {prefix}file_00000001.tmp"),
+            format!("\\#{prefix}é"),
+            format!("\\#{prefix}e"),
+            format!("\\!{prefix}é"),
+            format!("!{prefix}é"),
+            format!("\\#{prefix}é"),
+            format!("{prefix}file_00000002.tmp"),
+        ]
+        .join("\n");
+        let expected = vec![
+            (
+                5,
+                format!("duplicate pattern '{prefix}file_00000001.tmp' (first appeared on line 1)"),
+            ),
+            (
+                12,
+                format!("duplicate pattern '\\#{prefix}é' (first appeared on line 8)"),
+            ),
+            (
+                13,
+                format!("duplicate pattern '{prefix}file_00000002.tmp' (first appeared on line 2)"),
+            ),
+        ];
+        assert_eq!(kernel_suspicious_patterns(&content), expected);
+        assert_eq!(legacy_suspicious_patterns(&content), expected);
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
 
@@ -1025,6 +1068,28 @@ mod tests {
             crlf in proptest::bool::ANY,
         ) {
             let content = lines.join(if crlf { "\r\n" } else { "\n" });
+            proptest::prop_assert_eq!(
+                kernel_suspicious_patterns(&content),
+                legacy_suspicious_patterns(&content)
+            );
+        }
+
+        /// The same comparison on lines that share a long prefix, so that
+        /// equal and unequal lines agree on their first 200 or more bytes.
+        #[test]
+        fn lint_matches_legacy_algorithm_with_long_prefixes(
+            lines in proptest::collection::vec(
+                ("[ !#\\\\]{0,1}", "[ab/é]{0,3}"),
+                0..16,
+            ),
+            prefix_len in 200usize..260,
+        ) {
+            let prefix = "d/".repeat(prefix_len / 2);
+            let content = lines
+                .iter()
+                .map(|(lead, tail)| format!("{lead}{prefix}{tail}"))
+                .collect::<Vec<_>>()
+                .join("\n");
             proptest::prop_assert_eq!(
                 kernel_suspicious_patterns(&content),
                 legacy_suspicious_patterns(&content)

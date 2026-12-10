@@ -21,6 +21,12 @@ const RULE_SIZES: &[usize] = &[16, 64, 256, 1_024];
 const DEPTH_SIZES: &[usize] = &[4, 16, 64, 128];
 const VALIDATION_SIZES: &[usize] = &[64, 256, 1_024];
 const PLANNER_SIZES: &[usize] = &[128, 512, 2_048, 8_192];
+const LINT_PREFIX_LENGTHS: &[usize] = &[16, 256, 4_096];
+const LINT_PREFIX_PATTERNS: usize = 256;
+
+/// The directory prefix shared by every long-prefix lint pattern (issue #69).
+const LONG_SHARED_PREFIX: &str =
+    "build/generated-artifacts/very-long-shared-component-name/other-component/cache/content/";
 
 fn criterion_config() -> Criterion {
     Criterion::default()
@@ -166,6 +172,16 @@ impl ValidationFixture {
         Self::with_worktreeinclude(content)
     }
 
+    /// Distinct patterns that share a long directory prefix, so every
+    /// duplicate-check comparison runs through the whole prefix.
+    fn long_common_prefix(patterns: usize) -> Self {
+        let mut content = String::new();
+        for i in 0..patterns {
+            content.push_str(&format!("{LONG_SHARED_PREFIX}file_{i:08}.tmp\n"));
+        }
+        Self::with_worktreeinclude(content)
+    }
+
     fn with_worktreeinclude(content: String) -> Self {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().to_path_buf();
@@ -202,7 +218,9 @@ impl GitBackend for NoConfigGit {
     }
 
     fn gitlinks(&self, _source_root: &Path) -> WaftResult<HashSet<String>> {
-        unreachable!("validation benchmark only reads config")
+        // Validation walks the source tree and skips submodules; the fixture
+        // repository has none.
+        Ok(HashSet::new())
     }
 
     fn check_ignore(
@@ -575,6 +593,11 @@ fn bench_validation(c: &mut Criterion) {
         .copied()
         .map(|patterns| (patterns, ValidationFixture::shadowed_negations(patterns)))
         .collect();
+    let long_prefix_fixtures: Vec<_> = VALIDATION_SIZES
+        .iter()
+        .copied()
+        .map(|patterns| (patterns, ValidationFixture::long_common_prefix(patterns)))
+        .collect();
     let git = NoConfigGit;
 
     let mut unique = c.benchmark_group("validate_unique_rule_count");
@@ -614,6 +637,58 @@ fn bench_validation(c: &mut Criterion) {
         );
     }
     shadowed.finish();
+
+    let mut long_prefix = c.benchmark_group("validate_long_common_prefix_rule_count");
+    for (patterns, fixture) in &long_prefix_fixtures {
+        long_prefix.throughput(Throughput::Elements(*patterns as u64));
+        long_prefix.bench_with_input(
+            BenchmarkId::from_parameter(patterns),
+            fixture,
+            |b, fixture| {
+                b.iter(|| {
+                    black_box(waft::validate::validate(
+                        black_box(&fixture.ctx),
+                        &git,
+                        SymlinkPolicy::Follow,
+                    ))
+                });
+            },
+        );
+    }
+    long_prefix.finish();
+}
+
+/// Duplicate detection in the verified linter as the prefix every distinct
+/// pattern shares grows, at a fixed pattern count. Each comparison walks the
+/// shared prefix, so this isolates the cost of pattern equality (issue #69).
+fn bench_lint_common_prefix_length(c: &mut Criterion) {
+    let fixtures: Vec<(usize, Vec<Vec<u8>>)> = LINT_PREFIX_LENGTHS
+        .iter()
+        .copied()
+        .map(|prefix_len| {
+            let prefix = "p/".repeat(prefix_len / 2);
+            let lines = (0..LINT_PREFIX_PATTERNS)
+                .map(|i| format!("{prefix}file_{i:08}.tmp").into_bytes())
+                .collect();
+            (prefix_len, lines)
+        })
+        .collect();
+
+    let mut group = c.benchmark_group("lint_common_prefix_length");
+    for (prefix_len, lines) in &fixtures {
+        let line_refs: Vec<&[u8]> = lines.iter().map(Vec::as_slice).collect();
+        group.throughput(Throughput::Bytes(
+            lines.iter().map(|line| line.len() as u64).sum(),
+        ));
+        group.bench_with_input(
+            BenchmarkId::from_parameter(prefix_len),
+            &line_refs,
+            |b, line_refs| {
+                b.iter(|| black_box(waft_verified::lint::lint_lines(black_box(line_refs))));
+            },
+        );
+    }
+    group.finish();
 }
 
 fn bench_planner(c: &mut Criterion) {
@@ -732,6 +807,7 @@ criterion_group! {
         bench_worktreeinclude_depth,
         bench_candidate_enumeration,
         bench_validation,
+        bench_lint_common_prefix_length,
         bench_planner,
         bench_checked_manifest_execution
 }

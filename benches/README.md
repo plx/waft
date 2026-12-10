@@ -18,5 +18,8 @@ groups cover:
 - A negation-heavy nested case that exercises ancestor checks.
 - Default gix candidate enumeration as file count grows.
 - Validation of large rule files, including duplicate/shadowed-negation lint
-  scans.
+  scans and distinct patterns that share a long directory prefix.
+- Duplicate detection in the verified linter as the shared prefix of distinct
+  patterns grows (`lint_common_prefix_length`), which isolates the cost of
+  pattern equality.
 - Copy planning as eligible path count and path depth grow.
