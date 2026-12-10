@@ -4,6 +4,18 @@ All notable changes to waft will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Security
+
+- Treat every file under a sparse index's directory entry as tracked in the
+  default `gix` backend. A sparse index stores tracked files outside the
+  sparse-checkout cone as one directory entry, which the `gix` backend read as
+  a single name: it could select a tracked file recreated there, copy it onto
+  the tracked path in a destination, and replace a recreated tracked
+  destination file under `--overwrite`. The backend now expands those entries
+  from their trees, as `git ls-files` does for the `cli` backend.
+
 ## [0.1.0](https://github.com/plx/waft/releases/tag/v0.1.0) - 2026-09-07
 
 First supported release, from commit
