@@ -173,8 +173,15 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        if: runner.os != 'Windows'
         with:
           tool: just
+      # On windows-2025, install-action downloads the `just` release archive and
+      # then fails with `unzip: command not found`, before anything is built.
+      # Build `just` from crates.io there instead.
+      - name: Install just (Windows)
+        if: runner.os == 'Windows'
+        run: cargo install just --locked
       - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
       - name: just check-test
         run: just check-test
