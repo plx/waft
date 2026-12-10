@@ -21,7 +21,7 @@ interrupt during lock release could remove the next Git writer's lock.
 | --- | --- | --- |
 | Existing differing destinations survive default copies. A name appearing after planning is not clobbered. | Planner skips conflicts; `publish_noreplace` refuses occupied names. `copy_skips_untracked_conflict_without_overwrite`, `realfs_missing_copy_never_clobbers_path_that_appeared`. | CLI integration on each CI OS; anchored publication on Unix. |
 | Explicit overwrite replaces only a destination that still matches its recorded state. | Descriptor identity, mode, length and content fingerprint checks before exchange, then displaced-state verification and conditional rollback. `realfs_overwrite_refuses_a_destination_rewritten_during_publication`, `realfs_overwrite_does_not_undo_a_swap_onto_a_third_writers_file`. | Unix tests; exchange supported by the host filesystem. |
-| Unsupported rename flags take a recoverable fallback. | Move aside, no-clobber publish, checked cleanup/restore. `realfs_overwrite_replaces_without_exchange_or_rename_noreplace`, `realfs_overwrite_without_exchange_keeps_both_files_when_the_name_reappears`, `realfs_overwrite_reports_both_staging_and_displaced_leftovers`. | Deterministically injected unsupported/error results exercise real remaining syscalls. These are not field tests of SMB, NFS, or exFAT. |
+| Unsupported rename flags take a recoverable fallback. | Move aside, no-clobber publish, checked cleanup/restore. `realfs_overwrite_replaces_without_exchange_or_rename_noreplace`, `realfs_overwrite_without_exchange_keeps_both_files_when_the_name_reappears`, `realfs_overwrite_reports_both_staging_and_displaced_leftovers`, `realfs_overwrite_keeps_the_displaced_original_when_displacement_unwinds`. | Deterministically injected unsupported/error results exercise real remaining syscalls. These are not field tests of SMB, NFS, or exFAT. |
 | Permission repair keeps content, checks the repaired mode and name, and reports concurrent changes. | Descriptor `fchmod` plus revalidation. `copy_overwrite_repairs_permission_only_destination_without_rewriting_it`, `realfs_permission_repair_reports_a_mode_changed_after_the_chmod`, `realfs_permission_repair_refuses_when_the_destination_name_is_taken_after_the_chmod`. | Unix mode bits; no general promise to preserve ownership, ACLs, timestamps, or other metadata. |
 | Tracked names are checked again while holding Git's index lock. Cached lookup sees a replaced index. | `execute_refuses_path_that_became_tracked_after_planning`, `execute_holds_destination_index_lock_through_publication`, `a_reused_backend_instance_observes_a_path_becoming_tracked`. | Both gix and Git CLI backends; normal Git writers honoring `index.lock`. |
 | Vanished/changed sources fail per file; symlink swaps do not redirect Unix copies. | Source snapshots and descriptor-relative traversal. `plan_source_that_vanished_before_the_type_check_fails_only_that_file`, `realfs_rejects_source_ancestor_replaced_after_planning`, `realfs_rejects_source_replaced_by_fifo_without_blocking`. | Unix traversal tests and platform-independent planning tests. |
@@ -35,7 +35,9 @@ interrupt during lock release could remove the next Git writer's lock.
   later file fails. An error after publication can mean the destination already
   contains the new bytes; recovery errors name surviving files to inspect.
 - Exchange gives atomic visibility for one file. Displacement has a brief vacant
-  destination window and can leave recovery files if restore fails. File and
+  destination window and can leave recovery files if restore fails or the run
+  panics mid-displacement; the displaced original is never deleted before the
+  replacement is published. File and
   directory syncing reduces durability risk; no power-loss recovery is promised.
 - An open directory can be relocated after final pathname revalidation. Directory
   handles prevent redirection to another object, but cannot promise that its

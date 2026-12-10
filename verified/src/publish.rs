@@ -68,6 +68,9 @@
 //! * Guard (in [`removal`]), per guard state value: its name and identity never
 //!   change, it is never re-armed, a drop asks for at most one removal, and
 //!   every removal it hands out is entitled to exactly its name and identity.
+//!   A displaced guard is created disarmed, so it never asks for one: the
+//!   displaced name is unlinked only by the replacement machine's own proven
+//!   removal, after the replacement is published.
 //! * Repair (R1–R5 in [`repair`]): the read-back verdict with content
 //!   precedence; the mode applied is the planned source's; the revert mode is
 //!   exactly `expected & 0o7777`; a reported repair is exactly checks →
@@ -111,7 +114,9 @@
 //!   overwritten by unverified code;
 //! * classifies a rename's errno as "flag unsupported" with its errno table;
 //! * runs a guard's `Drop` on early return and unwinding (Verus does not model
-//!   unwinding);
+//!   unwinding), and asks it for its removal only through
+//!   `removal::GuardState::drop_removal`, so that only a staging guard can owe
+//!   one;
 //! * and the POSIX semantics written as ghost definitions in [`model`], with
 //!   its axioms (A-window, A-fresh; A-link for T1′ only).
 

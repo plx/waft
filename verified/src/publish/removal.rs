@@ -30,10 +30,15 @@
 //!   and identity.
 //!
 //! A staging guard is only created together with the staging file's check
-//! chain ([`crate::publish::ordering::Staged::created`]); a displaced guard
-//! only by the displacement machine. Neither can be re-aimed: kernel steps
-//! that remove a different inode from a guarded name build their own proven
-//! removal for it and disarm the guard.
+//! chain ([`crate::publish::ordering::Staged::created`]), armed. A displaced
+//! guard is only created by the displacement machine, and disarmed: since no
+//! guard is ever re-armed, it never hands out a removal, so a drop cannot
+//! unlink the displaced name at any point, including before the replacement
+//! is published, when that name holds the only copy of the original. The
+//! displacement machine removes the planned inode from it with its own proven
+//! removal, handed out only after the replacement is published. Neither guard
+//! can be re-aimed: kernel steps that remove a different inode from a guarded
+//! name build their own proven removal for it and disarm the guard.
 //!
 //! Trust: production probes the name the removal names, against
 //! [`RemovalProbe::identity`], and unlinks exactly that name when told to.
@@ -423,14 +428,20 @@ impl<I: Identity> GuardState<I> {
         GuardState { identity, armed: true, name: Ghost(Name::Staging) }
     }
 
-    /// Guard the displaced name, entitled to the planned destination inode.
+    /// Guard the displaced name, entitled to the planned destination inode,
+    /// disarmed: nothing is owed on drop. Until the replacement is published
+    /// the displaced name holds the only copy of the original, so a failure
+    /// must put it back or report it, never delete it; once the replacement
+    /// is published the displacement machine hands out its own proven removal
+    /// for it. Since no guard is ever re-armed, `drop_removal` never returns a
+    /// removal for a displaced guard.
     pub(crate) fn displaced(verified: I) -> (g: Self)
         ensures
             g.name() == Name::Displaced,
             g.ident() == Some(verified.ino()),
-            g.is_armed(),
+            !g.is_armed(),
     {
-        GuardState { identity: Some(verified), armed: true, name: Ghost(Name::Displaced) }
+        GuardState { identity: Some(verified), armed: false, name: Ghost(Name::Displaced) }
     }
 
     /// The identity the guard may remove, for kernel steps that publish the

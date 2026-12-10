@@ -13,10 +13,10 @@ this file covers proofs.
 | --- | --- |
 | Verified crate | `waft-verified` (`verified/`): 933 items verified, 0 errors, with Verus's `--no-cheating` check on the crate |
 | Trusted items in that crate | None: no `assume`, `admit`, `external_body`, `assume_specification`, `uninterp` or `verus::trusted`. The proofs still rely on 17 traits production implements, one unverified `vstd` function and `vstd`'s specifications of the standard library; see [Trust boundary](#trust-boundary). |
-| Kernel size | 4,984 executable lines, with 9,317 specification and 9,022 proof lines (Verus `line_count`) |
+| Kernel size | 4,972 executable lines, with 9,300 specification and 9,022 proof lines (Verus `line_count`) |
 | Production use | Ten areas of `src/` hand their main decisions to the kernels: paths, context and CLI policy, configuration, validation and reports, the Git backend, the rule engine, planning, execution and the index lock, file checks, and publication. What stays in production is listed under [Outside the verified boundary](#outside-the-verified-boundary). |
-| Production code | 6,757 non-test, non-comment, non-blank lines in `src/` on `main` before this work, 7,290 now. The growth is glue: conversions between production and kernel types, the trait implementations, and the drivers that perform the effects the kernels request. |
-| Behavior | Identical to `main` across 2,321 end-to-end CLI invocation pairs; one reachable panic is now an existing error ([details](#behavior-and-cost)) |
+| Production code | 6,757 non-test, non-comment, non-blank lines in `src/` on `main` before this work, 7,287 now. The growth is glue: conversions between production and kernel types, the trait implementations, and the drivers that perform the effects the kernels request. |
+| Behavior | Identical to `main` across 2,321 end-to-end CLI invocation pairs; one reachable panic is now an existing error, and an unwinding panic in the exchange-less fallback no longer deletes the displaced original ([details](#behavior-and-cost)) |
 | Cost | Release binary +1.7%; nine more crates to compile (`waft-verified`, `vstd` and seven Verus support crates); the Verus check takes about half a minute |
 
 ## What "verified" means here
@@ -139,8 +139,8 @@ and executable lines, and the [Trust boundary](#trust-boundary) lists them.
 | [Planner](#planner) | `src/planner.rs`, `src/eligibility_groups.rs`, `src/model.rs` | Per-file plan decisions; destination classification; directory promotion; manifest ordering and deduplication; dry-run accounting and exit status | 929 / 1,006 / 646 |
 | [Executor and Git index lock](#executor-and-git-index-lock) | `src/executor.rs` | Plan loop and counters; output and exit-status policy; index-lock retries; lock cleanup when a signal arrives | 1,368 / 968 / 423 |
 | [File checks: fingerprints, path components, comparison and stability](#file-checks-fingerprints-path-components-comparison-and-stability) | `src/fs.rs` | Content fingerprints; safe path walks; file comparison; stability checks; errno classification; retry and directory-creation steps | 664 / 693 / 311 (+10) |
-| [Publication protocols](#publication-protocols) | `src/fs.rs` (Unix) | No-clobber publication; which names cleanup may remove; exchange and displacement replacement with undo; permission repair; step order | 1,520 / 1,054 / 1,003 (+42) |
-| **Total** | | | **9,317 / 9,022 / 4,984 (+52)** |
+| [Publication protocols](#publication-protocols) | `src/fs.rs` (Unix) | No-clobber publication; which names cleanup may remove; exchange and displacement replacement with undo; permission repair; step order | 1,503 / 1,054 / 991 (+42) |
+| **Total** | | | **9,300 / 9,022 / 4,972 (+52)** |
 
 A "(+n)" counts lines that hold both proof and executable code.
 
@@ -1486,10 +1486,11 @@ latter are about the model.
   `ordering::Staged::created` (called by `AnchoredTempGuard::new`; it also
   creates the staging guard state) and the `StagingCheck<N>` steps, in
   `copy_file_anchored_unix`.
-- Guard entitlement: `removal::GuardState` (created only by `Staged::created`
-  and `replace::Aside::after_rename_aside`), in `AnchoredTempGuard` and its
-  `Drop`. Probe, then unlink only on proof: `removal::ProvenRemoval` and its
-  steps, in `remove_proven_name`, which runs every removal a kernel hands out.
+- Guard entitlement: `removal::GuardState` (created only by `Staged::created`,
+  armed, for the staging name, and by `replace::Aside::after_rename_aside`,
+  disarmed, for the displaced name), in `AnchoredTempGuard` and its `Drop`.
+  Probe, then unlink only on proof: `removal::ProvenRemoval` and its steps, in
+  `remove_proven_name`, which runs every removal a kernel hands out.
 - No-clobber publication (`RENAME_NOREPLACE`; only if that is unsupported, a
   hard link, then a proven removal of the extra name): `noreplace::NoReplace`
   and its steps, in `publish_noreplace`, for a missing destination and for
@@ -1519,6 +1520,14 @@ latter are about the model.
   never change, it is never re-armed, and `drop_removal` hands out at most one
   removal, entitled to exactly that name and identity. *Postconditions of
   `GuardState`'s methods and of every kernel step taking `&mut GuardState`.*
+  The displaced name's guard is created disarmed, so `drop_removal` never
+  hands out a removal for it: nothing a guard does can unlink the displaced
+  name, before the replacement is published (when it holds the only copy of
+  the original and the destination name is vacant) or after. Its only
+  removal is the kernel's own, handed out by `after_publish` once the
+  replacement is published (D2). *Postconditions of `GuardState::displaced`
+  and `after_rename_aside`, with the guard postconditions above; no kernel
+  step takes the displaced guard.*
 - No-clobber (NR1–NR4): the only unlink is of the published-from name, right
   after this publication's own successful link and a probe for the identity
   it was given, and there is none without an identity; a link only follows
@@ -1617,10 +1626,14 @@ latter are about the model.
   the mode, the read-back does not show the source's mode and `Repaired` is
   not reached.
 - A guard's `Drop` runs on early return and unwinding (Verus does not model
-  unwinding). Drop removals meet the removal contract, but their outcome is discarded and
-  they are in no trace the model theorems take; the ordering chain, each
-  publication record and each drop removal are separate traces, and no
-  theorem composes them into one run.
+  unwinding) and gets its removal only from `drop_removal`. Only a staging
+  guard can owe one, entitled to this run's own staging file under the
+  staging name; the displaced guard starts disarmed, so no drop removes the
+  displaced name, and its one removal, after publication, is in the
+  replacement's trace. Staging drop removals meet the removal contract, but
+  their outcome is discarded and they are in no trace the model theorems
+  take; the ordering chain, each publication record and each drop removal
+  are separate traces, and no theorem composes them into one run.
 - `effect` and `consistent` state the POSIX semantics of `renameat2`
   (`RENAME_NOREPLACE`, `RENAME_EXCHANGE`; `renameatx_np` on macOS),
   `renameat`, `linkat` and `unlinkat` that waft relies on. A-window is the
@@ -1656,8 +1669,8 @@ latter are about the model.
   `Replaced`: the proofs cover what was moved, swapped out or removed. Why:
   it would need a probe after publication, changing the call sequence.
 
-**Size:** 1520 spec / 1054 proof / 1003 exec lines, plus 42 counted as both
-proof and exec, and 0 trusted. By file: `replace` 532/415/482, `repair`
+**Size:** 1503 spec / 1054 proof / 991 exec lines, plus 42 counted as both
+proof and exec, and 0 trusted. By file: `replace` 515/415/470, `repair`
 280/124/213, `trace` 188/133/50, `model` 158/208/3, `noreplace` 152/111/90,
 `removal` 141/32/115, `ordering` 69/31/50; `publish.rs` is documentation.
 
@@ -1803,7 +1816,10 @@ of the fixes. The merged tree was then checked as a whole at commit `2d47a55`.
 Two later changes, one shared symlink-policy model and one shared
 path-component model, were reviewed, mutation-tested and audited on their own.
 On the final tree the Verus gate, the test suite and the end-to-end comparison
-pass.
+pass. A last kernel change, creating the displaced guard disarmed, was checked
+with one mutant (the guard created armed, which Verus rejects) and one vacuity
+probe in `after_rename_aside` (which fails as required); the CLI comparison was
+not re-run for it, since it changes only what an unwinding panic leaves.
 
 - **Claims audit.** Reviewers checked each claimed theorem against its Verus
   text: the quantifiers, the conditions, and whether it is a postcondition of
@@ -1872,10 +1888,24 @@ Known limits of the specifications themselves:
 
 **Behavior.** The kernels were written to mirror the decision code they
 replace, including quirks the area sections name. That they match it rests on
-review and testing, not proof. The one intended change: a reachable
-`unreachable!` panic in `RepoRelPath::normalize` now returns the existing
-"outside the repository root" error. One trigger is normalizing `../x` against
-the root `/`.
+review and testing, not proof. There are two intended changes:
+
+- A reachable `unreachable!` panic in `RepoRelPath::normalize` now returns the
+  existing "outside the repository root" error. One trigger is normalizing
+  `../x` against the root `/`.
+- In the exchange-less displacement fallback, the guard over the displaced
+  destination used to be armed from the moment the destination was moved
+  aside. An unwinding panic before the verdict would have let its `Drop`
+  unlink the original from the displaced name, even before the replacement
+  was published, while the destination name was vacant and the displaced name
+  held the only copy. No panic site is known in that window, so this was
+  latent. The guard now starts disarmed (see
+  [Publication protocols](#publication-protocols)), and such a panic leaves
+  the original under its `.waft-copy-*.displaced` name. The unit tests
+  `realfs_overwrite_keeps_the_displaced_original_when_displacement_unwinds`
+  and `realfs_overwrite_keeps_the_displaced_original_when_publication_unwinds`
+  inject a panic after the move aside and inside the publication; both fail
+  on the earlier code. Runs that do not panic behave as before.
 
 Evidence that nothing else changed:
 
@@ -1916,7 +1946,10 @@ They range from selection corner cases and odd-filesystem robustness to
 misleading diagnostics, and a few could lose data or crash. Apart from the
 panic noted under [Behavior and cost](#behavior-and-cost), this work did not
 fix them, so behavior stayed unchanged. They were reported to the maintainer
-privately, following [SECURITY.md](SECURITY.md).
+privately, following [SECURITY.md](SECURITY.md). Separately, the
+displaced-original window described under
+[Behavior and cost](#behavior-and-cost), which the publication kernel had
+documented as outside its model, was closed afterwards.
 
 ## Maintaining the proofs
 
