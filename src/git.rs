@@ -11,6 +11,7 @@
 //! Backend parity tests in `tests/backend_parity.rs` pin both implementations
 //! to the same observable behavior.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -398,7 +399,7 @@ impl GitGix {
                     source_root.display()
                 ),
             })?;
-            RepoIndexState::from_gix_index(&index, ignore_case)
+            RepoIndexState::from_gix_index(&repo, &index, ignore_case)
         })
     }
 
@@ -526,16 +527,88 @@ fn span_bytes(output: &[u8], span: git_parse::Span) -> &[u8] {
     &output[span.start..span.end]
 }
 
-fn gitlinks_from_gix_index(index: &gix::index::State) -> Result<HashSet<String>> {
-    index
-        .entries()
-        .iter()
-        .filter(|entry| entry.mode == gix::index::entry::Mode::COMMIT)
-        .map(|entry| {
-            RepoRelPath::from_git_bytes(entry.path(index).as_ref())
-                .map(|path| path.as_str().to_string())
-        })
-        .collect()
+/// One name a gix index tracks, after sparse directory entries are expanded.
+#[derive(Debug)]
+struct GixTrackedEntry<'index> {
+    path: Cow<'index, [u8]>,
+    /// A registered submodule (mode 160000).
+    is_gitlink: bool,
+}
+
+/// Every name the index tracks, in index order, as `git ls-files -s` lists
+/// them.
+///
+/// A sparse index (`git sparse-checkout set --cone --sparse-index`) stores
+/// each directory outside the sparse-checkout cone as one `040000` entry
+/// naming a tree, instead of one entry per file. Each file in that tree is
+/// still tracked; Git only skips it in the worktree, and a user can recreate
+/// it there. Reading the directory entry as a single name would let waft
+/// select such a file, or replace it in a destination. `git ls-files`
+/// expands these entries before listing, so the CLI backend never sees them;
+/// this expands them from the object database the same way, in tree order,
+/// which is index order.
+///
+/// An unreadable tree is an error rather than an empty directory: waft fails
+/// closed instead of guessing which names are tracked.
+fn gix_tracked_entries<'index>(
+    repo: &gix::Repository,
+    index: &'index gix::index::State,
+) -> Result<Vec<GixTrackedEntry<'index>>> {
+    let mut entries = Vec::with_capacity(index.entries().len());
+    for entry in index.entries() {
+        let path: &[u8] = entry.path(index).as_ref();
+        if entry.mode.is_sparse() {
+            expand_sparse_directory(repo, path, entry.id, &mut entries)?;
+        } else {
+            entries.push(GixTrackedEntry {
+                path: Cow::Borrowed(path),
+                is_gitlink: entry.mode == gix::index::entry::Mode::COMMIT,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+/// Append every non-directory entry of the sparse directory `directory`'s
+/// tree, with its full repository path.
+fn expand_sparse_directory(
+    repo: &gix::Repository,
+    directory: &[u8],
+    tree_id: gix::ObjectId,
+    entries: &mut Vec<GixTrackedEntry<'_>>,
+) -> Result<()> {
+    let expansion_error = |error: gix::Error| Error::Git {
+        message: format!(
+            "gix failed to expand sparse directory entry {} (tree {tree_id}): {error}",
+            String::from_utf8_lossy(directory)
+        ),
+    };
+    let mut recorder = gix::traverse::tree::Recorder::default();
+    repo.find_tree(tree_id)
+        .map_err(expansion_error)?
+        .traverse()
+        .depthfirst(&mut recorder)
+        .map_err(expansion_error)?;
+
+    // Git writes sparse directory names with a trailing slash; tolerate a
+    // writer that omits it rather than fusing the names together.
+    let mut prefix = directory.to_vec();
+    if !prefix.ends_with(b"/") {
+        prefix.push(b'/');
+    }
+    for record in recorder.records {
+        if record.mode.is_tree() {
+            continue;
+        }
+        let mut path = Vec::with_capacity(prefix.len() + record.filepath.len());
+        path.extend_from_slice(&prefix);
+        path.extend_from_slice(&record.filepath);
+        entries.push(GixTrackedEntry {
+            path: Cow::Owned(path),
+            is_gitlink: record.mode.is_commit(),
+        });
+    }
+    Ok(())
 }
 
 impl GitBackend for GitCli {
@@ -1044,7 +1117,8 @@ impl GitBackend for GitGix {
 /// boundary questions from a single index read.
 #[derive(Debug)]
 struct RepoIndexState {
-    /// Tracked-name lookup built from every index entry.
+    /// Tracked-name lookup built from every index entry, with a sparse
+    /// index's directory entries expanded to the files they stand for.
     tracked: TrackedPathLookup,
     /// Registered submodule paths (mode 160000 gitlinks).
     gitlinks: HashSet<String>,
@@ -1084,16 +1158,30 @@ impl RepoIndexState {
         })
     }
 
-    fn from_gix_index(index: &gix::index::State, ignore_case: bool) -> Result<Self> {
+    /// Build from a gix index, with sparse directory entries expanded from
+    /// `repo`'s object database (see [`gix_tracked_entries`]) so the names
+    /// match what [`Self::from_ls_files_stage_output`] receives from
+    /// `git ls-files -s`.
+    fn from_gix_index(
+        repo: &gix::Repository,
+        index: &gix::index::State,
+        ignore_case: bool,
+    ) -> Result<Self> {
+        let entries = gix_tracked_entries(repo, index)?;
+        let mut gitlinks = HashSet::new();
+        for entry in entries.iter().filter(|entry| entry.is_gitlink) {
+            gitlinks.insert(
+                RepoRelPath::from_git_bytes(&entry.path)?
+                    .as_str()
+                    .to_string(),
+            );
+        }
         Ok(Self {
             tracked: TrackedPathLookup::new(
-                index
-                    .entries()
-                    .iter()
-                    .map(|entry| entry.path(index).as_ref()),
+                entries.iter().map(|entry| entry.path.as_ref()),
                 ignore_case,
             ),
-            gitlinks: gitlinks_from_gix_index(index)?,
+            gitlinks,
             ignore_case,
         })
     }
@@ -2418,6 +2506,29 @@ mod tests {
         );
     }
 
+    fn git_stdout(dir: &Path, args: &[&str], stdin: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+
+        let mut child = isolated_git_command()
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to spawn git");
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        let output = child.wait_with_output().expect("failed to wait for git");
+        assert!(
+            output.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
     fn init_repo(dir: &Path) {
         run_git(dir, &["init"]);
         run_git(dir, &["config", "user.email", "test@test.com"]);
@@ -2594,6 +2705,175 @@ mod tests {
             names.contains(&"config/dev.env"),
             "expected config/dev.env in candidates, got: {names:?}"
         );
+    }
+
+    // ---- sparse index ----
+
+    fn object_id_from_stdout(stdout: Vec<u8>) -> String {
+        String::from_utf8(stdout).unwrap().trim().to_string()
+    }
+
+    /// `(path, is_gitlink)` for every record of `git ls-files -s -z`, which
+    /// expands a sparse index before listing.
+    fn ls_files_stage_names(root: &Path) -> Vec<(Vec<u8>, bool)> {
+        git_stdout(root, &["ls-files", "-s", "-z", "--full-name"], b"")
+            .split(|&byte| byte == 0)
+            .filter(|record| !record.is_empty())
+            .map(|record| {
+                let tab = record.iter().position(|&byte| byte == b'\t').unwrap();
+                (record[tab + 1..].to_vec(), record.starts_with(b"160000 "))
+            })
+            .collect()
+    }
+
+    /// A sparse index collapses each directory outside the sparse-checkout
+    /// cone into one `040000` entry. Every file under it is still tracked, so
+    /// the gix backend must read the names `git ls-files -s` lists, in the
+    /// same order, or it would select (and could overwrite) tracked files a
+    /// user recreated there.
+    #[test]
+    fn gix_index_names_match_ls_files_on_a_sparse_index() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        init_repo(root);
+
+        // `a.b` < `a/x.txt` < `a0` in index order only if the directory sorts
+        // with its trailing slash, as Git's tree order does.
+        for (path, content) in [
+            ("keep/k.txt", "k\n"),
+            ("excluded-sibling.txt", "s\n"),
+            ("excluded/t.env", "tracked\n"),
+            ("excluded/a.b", "ab\n"),
+            ("excluded/a/x.txt", "x\n"),
+            ("excluded/a0", "a0\n"),
+            ("excluded/deep/run.sh", "#!/bin/sh\n"),
+            ("z-after.txt", "z\n"),
+        ] {
+            write_file(&root.join(path), content);
+        }
+        run_git(root, &["add", "-f", "."]);
+        run_git(
+            root,
+            &["update-index", "--chmod=+x", "excluded/deep/run.sh"],
+        );
+        let link_blob = object_id_from_stdout(git_stdout(
+            root,
+            &["hash-object", "-w", "--stdin"],
+            b"t.env",
+        ));
+        run_git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{link_blob},excluded/link"),
+            ],
+        );
+        run_git(root, &["commit", "-m", "setup"]);
+        run_git(
+            root,
+            &["sparse-checkout", "set", "--cone", "--sparse-index", "keep"],
+        );
+
+        let repo = gix::discover(root).unwrap();
+        let index = repo.index_or_empty().unwrap();
+        assert!(
+            index.is_sparse(),
+            "the fixture must produce a sparse directory entry"
+        );
+
+        let expected = ls_files_stage_names(root);
+        assert!(
+            expected
+                .iter()
+                .any(|(path, _)| path.as_slice() == b"excluded/a/x.txt"),
+            "ls-files must expand the sparse directory: {expected:?}"
+        );
+        let actual: Vec<(Vec<u8>, bool)> = gix_tracked_entries(&repo, &index)
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.path.into_owned(), entry.is_gitlink))
+            .collect();
+        assert_eq!(actual, expected);
+
+        let state = RepoIndexState::from_gix_index(&repo, &index, false).unwrap();
+        assert!(state.tracked.contains(root, b"excluded/t.env"));
+        assert!(state.tracked.contains(root, b"excluded/a/x.txt"));
+        assert!(state.tracked.contains(root, b"excluded/link"));
+        assert!(
+            !state.tracked.contains(root, b"excluded/untracked.env"),
+            "only names in the sparse directory's tree are tracked"
+        );
+        assert!(state.gitlinks.is_empty());
+    }
+
+    /// Git never folds a directory holding a submodule into a sparse entry,
+    /// but a gitlink in an expanded tree is still reported as a submodule
+    /// boundary, as `ls-files` would report it after expanding.
+    #[test]
+    fn sparse_directory_expansion_reports_gitlinks_and_joins_names_with_one_slash() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        init_repo(root);
+
+        let blob =
+            object_id_from_stdout(git_stdout(root, &["hash-object", "-w", "--stdin"], b"x\n"));
+        let nested = object_id_from_stdout(git_stdout(
+            root,
+            &["mktree"],
+            format!("100644 blob {blob}\tx.txt\n").as_bytes(),
+        ));
+        let tree = object_id_from_stdout(git_stdout(
+            root,
+            &["mktree", "--missing"],
+            format!(
+                "100644 blob {blob}\tfile.env\n\
+                 040000 tree {nested}\tnested\n\
+                 160000 commit 1111111111111111111111111111111111111111\tsub\n"
+            )
+            .as_bytes(),
+        ));
+
+        let repo = gix::discover(root).unwrap();
+        let tree_id = gix::ObjectId::from_hex(tree.as_bytes()).unwrap();
+        for directory in [&b"dir/"[..], b"dir"] {
+            let mut entries = Vec::new();
+            expand_sparse_directory(&repo, directory, tree_id, &mut entries).unwrap();
+            let names: Vec<(&[u8], bool)> = entries
+                .iter()
+                .map(|entry| (entry.path.as_ref(), entry.is_gitlink))
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    (&b"dir/file.env"[..], false),
+                    (b"dir/nested/x.txt", false),
+                    (b"dir/sub", true),
+                ]
+            );
+        }
+    }
+
+    /// A sparse directory whose tree cannot be read must not read as empty:
+    /// that would quietly treat every file under it as untracked.
+    #[test]
+    fn sparse_directory_with_an_unreadable_tree_fails_closed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        init_repo(tmp.path());
+        let repo = gix::discover(tmp.path()).unwrap();
+        let missing = gix::ObjectId::from_hex(b"1111111111111111111111111111111111111111").unwrap();
+
+        let mut entries = Vec::new();
+        let error =
+            expand_sparse_directory(&repo, b"excluded/", missing, &mut entries).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("sparse directory entry excluded/"),
+            "{error}"
+        );
+        assert!(entries.is_empty());
     }
 }
 

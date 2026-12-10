@@ -6,6 +6,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- Stop negated extra excludes from re-including paths the built-in exclusion
+  set guards. The built-in set and the extras shared one matcher in which a
+  path's own `!pattern` was consulted before its excluded parent directory, so
+  `--extra-exclude '!*'`, or `extra = ["!*"]` in a repository-committed
+  `.waft.toml`, re-included everything `tooling-v1` withholds (`.claude/`,
+  `.conductor/`, `.git/`, ...) even when `--builtin-exclude-set tooling-v1` was
+  given on the command line. The built-in set is now its own matcher, which no
+  extra can negate.
+- Treat every file under a sparse index's directory entry as tracked in the
+  default `gix` backend. A sparse index stores tracked files outside the
+  sparse-checkout cone as one directory entry, which the `gix` backend read as
+  a single name: it could select a tracked file recreated there, copy it onto
+  the tracked path in a destination, and replace a recreated tracked
+  destination file under `--overwrite`. The backend now expands those entries
+  from their trees, as `git ls-files` does for the `cli` backend.
+
+### Changed
+
+- Extra excludes follow Git's exclude semantics. A negated extra overrides
+  earlier extras matching the same file or directory, but no longer
+  re-includes a path below an excluded directory: `logs/` followed by
+  `!logs/keep.md` now keeps nothing under `logs/` (write `logs/*` instead). A
+  negation from a lower-precedence layer, such as a project `.waft.toml`, can
+  therefore no longer re-include a file under a directory excluded by
+  `WAFT_EXTRA_EXCLUDE` or `--extra-exclude`.
+- Exclusion patterns are no longer matched against the source worktree root
+  itself, as in Git. Patterns that match only the root, such as `/`, `*/` or
+  `**/`, previously excluded every file at the top of the worktree; `*/` and
+  `**/` now exclude only files inside directories, and `/` excludes nothing.
+- Library API: `policy_filter::build_excluder` and `build_excluder_with_case`
+  return an `Excluder` (separate built-in and extra matchers) instead of a
+  single `ignore::gitignore::Gitignore`, and no longer take a source root.
+  Patterns match the repository-relative candidate path for any `source_root`
+  passed to `filter_paths`, including a relative one.
+
 ### Added
 
 - Verus-verified decision kernels in a new workspace crate, `waft-verified`.
@@ -22,6 +59,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Normalizing a path against a repository root that has no name (for example
   `../x` against `/`) returns the "outside the repository root" error instead
   of panicking.
+- Stop panicking (exit 101) when any environment variable's name or value is
+  not valid Unicode. Variables outside the `WAFT_` prefix are now ignored
+  whatever their encoding, and a `WAFT_*` name or value that is not valid
+  Unicode, `WAFT_CONFIG_PATH` included, is a configuration error. `--isolated`
+  runs were not affected.
 - When `--overwrite` falls back to moving the destination aside (filesystems
   that cannot exchange two names), an unwinding panic before the replacement
   is published and verified now keeps the original under its

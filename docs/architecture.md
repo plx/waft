@@ -135,9 +135,12 @@ All commands follow this pipeline:
    subtractive for `wt-0.39`). If no, `policy.when_missing` decides:
    `blank` selects nothing; `all-ignored` selects every git-ignored
    untracked file from the Git backend.
-6. **Policy filter** (`policy_filter.rs`) — drop paths matched by
+6. **Policy filter** (`policy_filter.rs`) — drop a path when
    `policy.builtin_exclude_set` (e.g. `tooling-v1`) or
-   `policy.extra_excludes`.
+   `policy.extra_excludes` excludes it or a directory above it. The two
+   compile to separate matchers, so a negated extra never re-includes a
+   built-in exclusion; among the extras, negation follows Git and cannot
+   re-include a path below an excluded directory.
 7. **Ignore filtering** (`git.rs`) — `check_ignore` retains only paths
    the Git backend confirms are git-ignored.
 8. **Planning** (`planner.rs`) — classify destinations, produce `CopyPlan`.
