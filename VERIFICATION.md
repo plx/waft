@@ -692,10 +692,12 @@ Both backends decide whether a repository path is tracked with one verified
 lookup, which fixes the answer and the exact identity probes behind it. The
 CLI backend reads `ls-files -s`, `worktree list --porcelain`,
 `check-ignore -v -n`, `ls-files --others` (all `-z`) and single-line
-`rev-parse` output with verified parsers. Policy kernels pick the backend,
-the case policy and `--bool` answers, spot a missing-repository message, run
-the index snapshot cache step, and decide which walked entries count as an
-existing `.worktreeinclude`.
+`rev-parse` output with verified parsers. The gix backend reads the index
+with gix and expands a sparse index's directory entries from their trees, so
+both backends feed the lookup the entries `ls-files -s` lists. Policy kernels
+pick the backend, the case policy and `--bool` answers, spot a
+missing-repository message, run the index snapshot cache step, and decide
+which walked entries count as an existing `.worktreeinclude`.
 
 **Verified decisions**
 - Trackedness and the paths stat-ed for it: `TrackedLookup::select` in
@@ -808,10 +810,14 @@ existing `.worktreeinclude`.
   probe), builds from the index as it stands, and its slot returns the last
   store (production is single-threaded). The ghost logs stand for the real
   calls.
-- Entries are the index's spellings (from `parse_ls_files_stage` or gix's
-  index reader); Git writes its documented `-z` formats and reports a
-  discovery miss with `not a git repository`; `usize_from_str` is
-  `str::parse::<usize>`, by reading and the check-ignore differential test.
+- Entries are the index's spellings: from `parse_ls_files_stage` over
+  `ls-files -s`, which expands a sparse index, or from gix's index reader
+  with each sparse directory entry replaced by the files of its tree
+  (`gix_tracked_entries`). A sparse directory entry itself is never an entry:
+  read as one name, it would leave every file under it untracked. Git writes
+  its documented `-z` formats and reports a discovery miss with
+  `not a git repository`; `usize_from_str` is `str::parse::<usize>`, by
+  reading and the check-ignore differential test.
   `index_stamp` is injective (by construction, spot-checked by a unit test)
   and equal stamps are assumed to mean equal index contents, because Git
   replaces the index by rename.
@@ -838,8 +844,13 @@ existing `.worktreeinclude`.
 - Spawning `git`, exit statuses, the `check-ignore` stdin encoding, stats and
   path conversions: I/O glue; the encoding could move into a kernel.
 - The gix backend's discovery, `show_toplevel`, `list_worktrees`,
-  `check_ignore` matching, config reads and index extraction: gix types,
-  outside what Verus reaches here.
+  `check_ignore` matching, config reads and index extraction, including the
+  expansion of sparse directory entries from the object database
+  (`gix_tracked_entries`, which fails rather than expand an unreadable tree
+  to nothing): gix types, outside what Verus reaches here. A unit test pins
+  the expanded entries, in order, to `ls-files -s` on a sparse index, and
+  backend-parity tests check both backends' tracked answers, selection and
+  copies there.
 - The walkers' candidate pipeline and the error-skipping
   `walk_for_first_worktreeinclude` walk (their nested-checkout filter is
   `boundary::is_git_boundary`), and `RepoStateCache`'s first-answer memos:
