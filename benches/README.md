@@ -19,11 +19,14 @@ groups cover:
 - `.worktreeinclude` explanation as nested rule depth grows.
 - A negation-heavy nested case that exercises ancestor checks.
 - Default gix candidate enumeration as file count grows.
-- Validation of large rule files, including duplicate/shadowed-negation lint
-  scans, 10,000 to 100,000 repeated negations with no literal directory
-  exclusion, whose shadow check should cost nothing, distinct patterns that
-  share a long directory prefix, and long runs of a few repeated patterns,
-  whose duplicate search should stay linear in the line count.
+- Validation of large rule files:
+  - duplicate and shadowed-negation lint scans as the rule count grows;
+  - 10,000 to 100,000 lines of negations interspersed with comments, blank
+    lines and ordinary patterns, with no literal directory exclusion, whose
+    shadow check should cost nothing;
+  - distinct patterns that share a long directory prefix;
+  - long runs of two repeated patterns, whose duplicate search should stay
+    linear in the line count.
 - Duplicate detection in the verified linter as the shared prefix of distinct
   patterns grows (`lint_common_prefix_length`), which isolates the cost of
   pattern equality.

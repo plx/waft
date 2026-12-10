@@ -48,9 +48,11 @@
 //! * [`uncovered`]: `r[i]` holds exactly when `eligible[i]` is not among the
 //!   covered paths. `theorem_partition`: when the covered paths are eligible,
 //!   the eligible paths are exactly the covered ones plus the remaining ones,
-//!   and no path is both. Since the planner turns reported directories back
-//!   into their files, directory promotion can neither add nor drop a file
-//!   from the copy plan.
+//!   and no path is both. Production computes the remaining paths with
+//!   `BTreeSet::difference` and checks them against [`uncovered`] in debug
+//!   builds and tests, so on the inputs those checks see, and since the
+//!   planner turns reported directories back into their files, directory
+//!   promotion neither adds nor drops a file from the copy plan.
 //! * [`sort_unique`]: afterwards the keys are strictly increasing (no path
 //!   appears twice, so each repository-relative path is planned at most
 //!   once), the set of keys is unchanged, and every element is one of the

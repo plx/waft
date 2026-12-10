@@ -14,9 +14,9 @@ this file covers proofs.
 | Verified crate | `waft-verified` (`verified/`): 939 items verified, 0 errors, with Verus's `--no-cheating` check on the crate |
 | Trusted items in that crate | None: no `assume`, `admit`, `external_body`, `assume_specification`, `uninterp` or `verus::trusted`. The proofs still rely on 17 traits production implements, one unverified `vstd` function and `vstd`'s specifications of the standard library; see [Trust boundary](#trust-boundary). |
 | Kernel size | 5,011 executable lines, with 9,376 specification and 9,131 proof lines (Verus `line_count`) |
-| Production use | Ten areas of `src/` hand their main decisions to the kernels: paths, context and CLI policy, configuration, validation and reports, the Git backend, the rule engine, planning, execution and the index lock, file checks, and publication. What stays in production is listed under [Outside the verified boundary](#outside-the-verified-boundary). |
+| Production use | Ten areas of `src/` hand their main decisions to the kernels: paths, context and CLI policy, configuration, validation and reports, the Git backend, the rule engine, planning, execution and the index lock, file checks, and publication. One kernel, `groups::uncovered`, is instead a reference that production's faster code is tested against ([Tested against a verified reference](#tested-against-a-verified-reference)). What stays in production is listed under [Outside the verified boundary](#outside-the-verified-boundary). |
 | Production code | 6,757 non-test, non-comment, non-blank lines in `src/` on `main` before this work, 7,397 now. The growth is glue: conversions between production and kernel types, the trait implementations, and the drivers that perform the effects the kernels request. |
-| Behavior | Identical to `main` across 2,321 end-to-end CLI invocation pairs; one reachable panic is now an existing error, and a later security fix changed exclusion verdicts on both ([details](#behavior-and-cost)) |
+| Behavior | The fixes for the performance regressions (#69 to #74) changed no CLI output in a 2,321-pair end-to-end comparison against the code before them; one reachable panic is now an existing error, and three later fixes change behavior on purpose: a negated extra exclude no longer re-includes a built-in exclusion, a non-Unicode environment variable no longer panics, and `gix` treats files under sparse-index directory entries as tracked ([details](#behavior-and-cost)) |
 | Cost | Release binary +1.7%; nine more crates to compile (`waft-verified`, `vstd` and seven Verus support crates); the Verus check takes about half a minute |
 
 ## What "verified" means here
@@ -83,6 +83,12 @@ relies on:
   operating system, `std`, `ignore` or Git. The sections say where each model
   is used and which are pinned by tests.
 
+One call site relies on none of these kinds. Production computes
+`eligibility_groups::compute`'s remaining files with its own code, and debug
+builds compare the answer with a verified kernel, so that kernel's guarantees
+reach production only as far as the tests do; see
+[Tested against a verified reference](#tested-against-a-verified-reference).
+
 ## Running the proofs
 
 ```sh
@@ -91,8 +97,8 @@ just check-verus          # or: bash scripts/verus-verify.sh
 
 The script:
 
-- downloads the pinned Verus release (0.2026.11.22.1ce6a59) for Linux x86-64 and
-  checks its SHA-256. Elsewhere, set `VERUS_HOME` to an unpacked release of
+- downloads the pinned Verus release (0.2026.11.22.1ce6a59) for Linux x86-64
+  and checks its SHA-256. Elsewhere, set `VERUS_HOME` to an unpacked release of
   the same version; the script then skips the download.
 - installs the Rust toolchain that release needs (1.100.0) if it
   is missing.
@@ -142,7 +148,9 @@ and executable lines, and the [Trust boundary](#trust-boundary) lists them.
 | [Publication protocols](#publication-protocols) | `src/fs.rs` (Unix) | No-clobber publication; which names cleanup may remove; exchange and displacement replacement with undo; permission repair; step order | 1,520 / 1,054 / 1,003 (+42) |
 | **Total** | | | **9,376 / 9,131 / 5,011 (+53)** |
 
-A "(+n)" counts lines that hold both proof and executable code.
+A "(+n)" counts lines that hold both proof and executable code. The Planner
+row includes `groups::uncovered`, which production runs only as a
+[verified reference](#tested-against-a-verified-reference) in debug builds.
 
 The sections below cover each area in the same layout:
 
@@ -371,15 +379,14 @@ repository, and which target a `.git` file names.
   kernel with the former std-based parse.*
 
 **Assumed, not proved**
-- `PathIdentities` gives equal keys exactly to `Path`-equal paths: it
-  interns through a `HashMap<PathBuf, usize>`, assigning keys in insertion
-  order, so it relies on std's `Hash` for `Path` agreeing with its
-  component-wise `Eq` (unit-tested, including equivalent spellings and
-  agreement with the former linear-search interning). Records are
-  `list_worktrees` output in order; each toplevel is `show_toplevel`'s answer
-  for the argument its variant names; both backends flag only the first
-  record as main (proved for the CLI parser by `git_parse::parse_worktree_list`,
-  by construction in the gix backend).
+- `PathIdentities` gives equal keys exactly to `Path`-equal paths: it interns
+  through a `HashMap<PathBuf, usize>`, assigning keys in insertion order, so it
+  relies on std's `Hash` for `Path` agreeing with its component-wise `Eq`
+  (unit-tested, including equivalent spellings and agreement with the former
+  linear-search interning). Records are `list_worktrees` output in order; each
+  toplevel is `show_toplevel`'s answer for the argument its variant names; both
+  backends flag only the first record as main (proved for the CLI parser by
+  `git_parse::parse_worktree_list`, by construction in the gix backend).
   `Cli::command_kind`'s subcommand match and the `CommandKind` conversions in
   `src/context.rs` mirror the enums (unit-tested).
 - `ProcessConfigPath` classifies `std::env::var` faithfully; `FsBoundaryProbes`
@@ -425,7 +432,8 @@ with `gitfile` 236/238/127; `component_prefix` counts under paths.
 ### Configuration policy
 
 **Production code:** `src/config.rs`. **Kernels:**
-`waft_verified::policy::{vocab, merge, raw, env_layer, user_source, discovery}`.
+`waft_verified::policy::{vocab, merge, raw, env_layer, user_source,
+discovery}`.
 
 The kernels decide the knobs' spellings and presets, the layer order and
 merge, config-file acceptance, the `WAFT_*` variables and their values, the
@@ -536,14 +544,14 @@ the one `From` conversion in `src/config.rs`.
 
 **Still unverified here**
 - The loop over `std::env::vars_os()` (skipping names outside the `WAFT_`
-  prefix, decoding the rest, last occurrence wins, first error returns,
-  field assignment): a kernel consuming entries one at a time could take it
-  with more work; collecting them first would change the order of reads and
-  errors, so it stays glue. The prefix filter cannot skip a policy variable:
-  `theorem_env_key_table` proves each name starts with `WAFT_`, and a unit
-  test passes every name through the filter. Decoding is `OsStr` glue: a
-  `WAFT_*` name or value that is not valid Unicode is a configuration error,
-  and other variables are never decoded. The legacy `discover_project_configs`, called
+  prefix, decoding the rest, last occurrence wins, first error returns, field
+  assignment): a kernel consuming entries one at a time could take it with more
+  work; collecting them first would change the order of reads and errors, so it
+  stays glue. The prefix filter cannot skip a policy variable:
+  `theorem_env_key_table` proves each name starts with `WAFT_`, and a unit test
+  passes every name through the filter. Decoding is `OsStr` glue: a `WAFT_*`
+  name or value that is not valid Unicode is a configuration error, and other
+  variables are never decoded. The legacy `discover_project_configs`, called
   only by tests, could use the discovery oracle pattern.
 - TOML deserialization and clap's flag parsing: outside Verus's reach here.
 - File loading, discovery's path work (`strip_prefix`, the root always
@@ -625,14 +633,14 @@ specification; the `source_kind` label only against a hand-written model.
 - The duplicate search compares each line only with an index of distinct
   patterns, as the pre-kernel `seen_patterns` did: the loop invariant
   `spec_first_occurrences` says every entry is the first occurrence of a line
-  that is not blank or a comment, and every such earlier line has an entry
-  with the same text. That invariant is what proves the least-earlier-copy
-  verdict above, and the search for one line compares at most as many
-  entries as the index holds. *Postcondition of the private
-  `first_occurrence_of`; loop invariant and lemmas in
-  `lint_lines_counting_probes`, which `lint_lines` wraps.* The total comparison count it returns is not in
-  its postcondition; a unit test checks it is exactly `3n - 2` for `n` copies
-  of one pattern followed by `n` of another.
+  that is not blank or a comment, and every such earlier line has an entry with
+  the same text. That invariant is what proves the least-earlier-copy verdict
+  above, and the search for one line compares at most as many entries as the
+  index holds. *Postcondition of the private `first_occurrence_of`; loop
+  invariant and lemmas in `lint_lines_counting_probes`, which `lint_lines`
+  wraps.* The total comparison count it returns is not in its postcondition; a
+  unit test checks it is exactly `3n - 2` for `n` copies of one pattern
+  followed by `n` of another.
 - For every `planner::entry::EntryWorld` and both flags, the table
   `spec_plan_outcome` is `planner::entry::plan_entry_spec`'s outcome up to
   the kind of copy or failure (`theorem_model_is_planner`). For a regular
@@ -1063,16 +1071,16 @@ the extras follows Git (see the changelog).
 - `RuleFilePath`, `DiagnosisProbes` and `walk::entry_kind` report the
   filesystem facts they name, stably for one decision (the later read is not
   covered); the Git backend's existence walk and candidate lists are right.
-- `str::lines` splits the file, vstd's specification of
-  `char::is_whitespace` matches std's, `as_bytes()` is the UTF-8 encoding of
-  the line's characters (vstd's model of `&str` bytes), and the `chars()`
-  conversions and range-to-`String` rebuilds are faithful; sample tests
-  compare both grammars, and the two-stage production path, with the
-  replaced code, and a test counts the lines decoded. Provenance assumes `ignore` reports its
-  highest-index matching glob and keeps the recorded text as
-  `Glob::original`; when no recorded text equals it (a line ending in an
-  escaped space, per the hand-written `ignore_original_text` model),
-  `glob_line_info` reports line 0, preserved as-is.
+- `str::lines` splits the file, vstd's specification of `char::is_whitespace`
+  matches std's, `as_bytes()` is the UTF-8 encoding of the line's characters
+  (vstd's model of `&str` bytes), and the `chars()` conversions and
+  range-to-`String` rebuilds are faithful; sample tests compare both grammars,
+  and the two-stage production path, with the replaced code, and a test counts
+  the lines decoded. Provenance assumes `ignore` reports its highest-index
+  matching glob and keeps the recorded text as `Glob::original`; when no
+  recorded text equals it (a line ending in an escaped space, per the
+  hand-written `ignore_original_text` model), `glob_line_info` reports line 0,
+  preserved as-is.
 - `path_match_kind` and `policy_filter::verdict` map `ignore::Match` to
   `MatchKind` faithfully; the `policy::vocab` `From` conversions in
   `src/config.rs` are faithful; `effective_case_insensitive` passes
@@ -1133,10 +1141,11 @@ kernel's own failure decision.
   `EligibilityGroups::from_files`, which only tests and benchmarks call.
   `groups::dir_copyable` in `WalkContext::walk_dir`.
   `groups::outermost` in `eligibility_groups::compute`.
-- `groups::uncovered` is the [verified reference](#tested-against-a-verified-reference)
-  for `compute`'s remaining files. Production computes them with
-  `BTreeSet::difference`; `debug_check_remaining` compares that with the
-  reference in every debug build, so on every test run.
+- `groups::uncovered` is the [verified
+  reference](#tested-against-a-verified-reference) for `compute`'s remaining
+  files. Production computes them with `BTreeSet::difference`;
+  `debug_check_remaining` compares that with the reference in every debug
+  build, so on every test run.
 - `tally::{tally, shows_entry, dry_run_summary}` in `render_dry_run`.
   `tally::planning_failures` in `planner::planning_failures`, which decides
   the dry run's exit status.
@@ -1284,7 +1293,8 @@ of that protocol, not about the drivers.
   `execute`, with `PlanRunner` as the `EntryRunner`. The CLI reaches only its
   real-run route with a destination root: `copy --dry-run` returns before
   `execute` (the dry-run route is what the [Planner](#planner) section's
-  `tally` theorems compare against), and planning without a root yields no entries.
+  `tally` theorems compare against), and planning without a root yields no
+  entries.
 - Exit status: `execute::failure_summary`, in `report_has_failures`. Printed
   rows and summary clauses: `execute::{prints_row, summary_plan}`, in
   `render_report`.
@@ -1386,14 +1396,14 @@ of that protocol, not about the drivers.
   file's descriptor and treats `AlreadyExists`, and only it, as contention.
   `FileSystem::copy_file` calls `before_publish` at most once, before
   publishing.
-- `kernel_entry`, `kernel_expectation`, `kernel_publish_kind` and
-  `row_counter` map each variant to its namesake (exhaustive matches; the last
-  three pinned by `kernel_conversions_are_one_to_one`, `kernel_entry`
-  exercised by `execute_counts_each_entry_once_and_reports_all_but_up_to_date`).
+- `kernel_entry`, `kernel_expectation`, `kernel_publish_kind` and `row_counter`
+  map each variant to its namesake (exhaustive matches; the last three pinned
+  by `kernel_conversions_are_one_to_one`, `kernel_entry` exercised by
+  `execute_counts_each_entry_once_and_reports_all_but_up_to_date`).
   `failure_summary`'s requirement holds for every report `execute` builds (a
-  `run_plan` postcondition, not checked at run time); a hand-built
-  `CopyReport` passed to the public `report_has_failures` gets plain `usize`
-  addition, as before.
+  `run_plan` postcondition, not checked at run time); a hand-built `CopyReport`
+  passed to the public `report_has_failures` gets plain `usize` addition, as
+  before.
 - The model's hypotheses: waft is single-threaded; `SeqCst` gives one order;
   the handler runs to completion while the main thread waits (its `sa_mask`
   blocks both signals), so its two loads agree and the model omits
@@ -1701,10 +1711,10 @@ latter are about the model.
   the mode, the read-back does not show the source's mode and `Repaired` is
   not reached.
 - A guard's `Drop` runs on early return and unwinding (Verus does not model
-  unwinding). Drop removals meet the removal contract, but their outcome is discarded and
-  they are in no trace the model theorems take; the ordering chain, each
-  publication record and each drop removal are separate traces, and no
-  theorem composes them into one run.
+  unwinding). Drop removals meet the removal contract, but their outcome is
+  discarded and they are in no trace the model theorems take; the ordering
+  chain, each publication record and each drop removal are separate traces, and
+  no theorem composes them into one run.
 - `effect` and `consistent` state the POSIX semantics of `renameat2`
   (`RENAME_NOREPLACE`, `RENAME_EXCHANGE`; `renameatx_np` on macOS),
   `renameat`, `linkat` and `unlinkat` that waft relies on. A-window is the
@@ -1797,8 +1807,8 @@ unproved step of its own. The guarantees above still rest on the following.
   One `vstd` function with an unverified body, `vstd::slice::slice_to_vec`,
   runs in production (used by `components`).
 - `cargo verus verify` compiles the same crates.io `vstd` that the production
-  build uses (`=0.0.0-2026-11-22-0344`), so proofs and production share one `vstd`.
-  That version is the one the pinned Verus release expects.
+  build uses (`=0.0.0-2026-11-22-0344`), so proofs and production share one
+  `vstd`. That version is the one the pinned Verus release expects.
 
 **Oracles production implements.** Kernels reach effects through traits that
 production implements, and Verus trusts each implementation's postconditions.
@@ -1835,6 +1845,14 @@ the protocol requires, and keep it from building kernel states directly. They
 do not show that an answer came from the named system call. Unverified code
 could still produce any state, including `Ready` or a `Removed` outcome, from
 made-up answers. Production is trusted to feed real answers.
+
+**Reference-tested call sites.** Where production computes an answer itself
+and only checks it against a kernel
+([Tested against a verified reference](#tested-against-a-verified-reference)),
+no postcondition covers production's answer: agreement rests on the
+debug-build check and the tests that drive it, and release builds skip the
+check. One call site is in this tier: `BTreeSet::difference` in
+`eligibility_groups::compute`, checked against `groups::uncovered`.
 
 **Models.** The following are proved about hand-written models:
 - the signal-safety properties of the index lock;
@@ -1897,6 +1915,11 @@ inventory for this record found three kinds:
   - error-to-default mappings for Git configuration reads;
   - message and table rendering.
 
+One more call site falls between the kernels and these kinds: `compute`'s
+remaining-file subtraction runs `BTreeSet::difference`, which debug builds and
+the test suite check against the verified `groups::uncovered` (see
+[Tested against a verified reference](#tested-against-a-verified-reference)).
+
 Verus limitations that shaped the boundary, on this release:
 
 - No specifications for many `str` methods (`starts_with`, `split`, `trim`,
@@ -1911,16 +1934,16 @@ rules out wrapping those APIs in trusted specifications.
 ## How the proofs were checked
 
 A proof is only as good as its specification. Every area therefore went through
-an adversarial review after it was written, a fix pass, and an independent audit
-of the fixes. The merged tree was then checked as a whole at commit `2d47a55`.
-Two later changes, one shared symlink-policy model and one shared
+an adversarial review after it was written, a fix pass, and an independent
+audit of the fixes. The merged tree was then checked as a whole at commit
+`2d47a55`. Two later changes, one shared symlink-policy model and one shared
 path-component model, were reviewed, mutation-tested and audited on their own.
-A third, the exclusion fix that replaced the exclusion kernel's
-specification, was mutation-tested (9 mutants, all rejected by Verus) and
-vacuity-probed (4 probes, all failing as required) by its author; it has not
-had an independent audit. On the final tree the Verus gate and the test suite
-pass. The end-to-end comparison ran before the exclusion fix (see
-[Behavior and cost](#behavior-and-cost)).
+A third, the exclusion fix that replaced the exclusion kernel's specification,
+was mutation-tested (9 mutants, all rejected by Verus) and vacuity-probed (4
+probes, all failing as required) by its author; it has not had an independent
+audit. On the final tree the Verus gate and the test suite pass. The end-to-end
+comparison ran before the exclusion fix (see [Behavior and
+cost](#behavior-and-cost)).
 
 - **Claims audit.** Reviewers checked each claimed theorem against its Verus
   text: the quantifiers, the conditions, and whether it is a postcondition of
@@ -1994,12 +2017,17 @@ review and testing, not proof. The one intended change: a reachable
 "outside the repository root" error. One trigger is normalizing `../x` against
 the root `/`.
 
-A later security fix changed the exclusion filter on `main` and here alike,
-together with its kernel: the built-in exclusion set and the extra excludes
-are separate matchers, so a negated extra no longer re-includes a path the
-built-in set excludes, and negation among the extras follows Git (see the
-rule-engine section and the changelog). The comparison below ran before that
-fix and was not repeated.
+Three later fixes change behavior on purpose (see the changelog):
+
+- A security fix changed the exclusion filter and its kernel: the built-in
+  exclusion set and the extra excludes are separate matchers, so a negated
+  extra no longer re-includes a path the built-in set excludes, and negation
+  among the extras follows Git (rule-engine section).
+- An environment variable outside `WAFT_*` whose name or value is not valid
+  Unicode no longer panics, and such a `WAFT_*` variable is a configuration
+  error naming the variable (configuration section).
+- The `gix` backend treats files under a sparse index's directory entries as
+  tracked (Git backend section).
 
 Evidence that nothing else changed:
 
@@ -2010,9 +2038,11 @@ Evidence that nothing else changed:
   comparisons with up to several hundred thousand cases, for example 505,440
   context-resolution combinations and 200,000 path-normalization inputs.
 - **End-to-end comparison.** Release builds of `main` and of this branch ran
-  side by side at `c25c8b9`, the last code change: 153
-  scenarios, most of them once with each Git backend (267 scenario runs), for
-  2,321 invocation pairs.
+  side by side at `c25c8b9`, before the fixes above: 153 scenarios, most of
+  them once with each Git backend (267 scenario runs), for 2,321 invocation
+  pairs. The same harness then compared the branch just before the merged
+  fixes for the performance regressions #69 to #74 (`f794e3c`) with the
+  branch after them (`198aa77`): all 2,321 pairs matched.
   - The scenarios cover every subcommand and the main flags, rule-file
     variants, file states, configuration files, environment variables, odd
     paths and repository layouts.
@@ -2041,8 +2071,9 @@ misleading diagnostics, and a few could lose data or crash. Apart from the
 panic noted under [Behavior and cost](#behavior-and-cost), this work did not
 fix them, so behavior stayed unchanged. One has since been fixed separately:
 negated extra excludes re-included paths the built-in exclusion set guards,
-which an earlier version of the exclusion kernel pinned as current behavior. They were reported to the maintainer
-privately, following [SECURITY.md](SECURITY.md).
+which an earlier version of the exclusion kernel pinned as current behavior.
+They were reported to the maintainer privately, following
+[SECURITY.md](SECURITY.md).
 
 ## Maintaining the proofs
 
