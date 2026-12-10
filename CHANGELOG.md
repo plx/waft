@@ -68,6 +68,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   whatever their encoding, and a `WAFT_*` name or value that is not valid
   Unicode, `WAFT_CONFIG_PATH` included, is a configuration error. `--isolated`
   runs were not affected.
+- When `--overwrite` falls back to moving the destination aside (filesystems
+  that cannot exchange two names), an unwinding panic before the replacement
+  is published and verified now keeps the original under its
+  `.waft-copy-*.displaced` name. Its cleanup guard used to be armed from the
+  moment the destination was moved aside and could have deleted the original
+  while the destination name was vacant. No panic is known to reach that
+  window.
 
 ## [0.1.0](https://github.com/plx/waft/releases/tag/v0.1.0) - 2026-09-07
 

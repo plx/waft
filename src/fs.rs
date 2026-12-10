@@ -591,6 +591,13 @@ fn flag_attempt(result: Result<(), rustix::io::Errno>) -> kernel::noreplace::Att
 /// guarded name hands out its own proven removal for it and disarms the guard.
 /// The state is set once, at construction, and never replaced.
 ///
+/// Only a staging guard starts armed. The guard over the name a destination
+/// was displaced to starts disarmed, and a guard is never re-armed, so its
+/// `Drop` never removes anything: until the replacement is published that name
+/// holds the only copy of the original, so an unwinding panic leaves it where
+/// it is, and once the replacement is published the kernel hands out its own
+/// removal for it.
+///
 /// This narrows the window; it does not close it. POSIX has no conditional
 /// unlink — no `unlinkat` that takes an inode — so between the proof and the
 /// `unlinkat` the name can still be re-pointed and the file that lands there
@@ -638,6 +645,11 @@ impl<'a> AnchoredTempGuard<'a> {
 
     /// Guard `name` under `parent` with a state the kernel created — the name
     /// a destination was displaced to, entitled to exactly the planned inode.
+    ///
+    /// The kernel creates that state disarmed, and a guard is never re-armed,
+    /// so this guard's `Drop` never removes anything: until the replacement is
+    /// published the displaced name holds the only copy of the original, and
+    /// afterwards the kernel hands out its own removal for it.
     fn with_state(
         parent: &'a OwnedFd,
         name: OsString,
@@ -1293,6 +1305,13 @@ fn replace_verified_destination(
 /// rather than cleaned up. On this path "the previous destination is already
 /// gone" no longer describes any outcome.
 ///
+/// The same holds when this function does not reach a verdict at all: the
+/// guard over the displaced name is disarmed from the start, so a panic that
+/// unwinds out of it leaves the displaced file in place. The only removal of
+/// that file is the kernel's own, handed out once the replacement is
+/// published; on the way out the unwind removes at most this run's own
+/// staging file.
+///
 /// Each of those decisions is the publication kernel's; `aside` is its state
 /// after the destination was re-proved.
 #[cfg(unix)]
@@ -1317,8 +1336,13 @@ fn replace_by_displacement(
         parent,
         &displaced_name,
     ))?;
-    let mut displaced_guard =
-        AnchoredTempGuard::with_state(parent, displaced_name, displaced_state);
+    // The kernel hands this guard out disarmed, so it never removes the
+    // displaced name on its own — not on an early return, and not while a
+    // panic unwinds before the replacement is published, when that name holds
+    // the only copy of the original and the destination name is vacant. The
+    // only unlink of the planned file there is the kernel's own `Cleanup`
+    // removal, after the replacement is published.
+    let displaced_guard = AnchoredTempGuard::with_state(parent, displaced_name, displaced_state);
     let displaced = Displaced {
         directory: parent_directory,
         destination: destination_path,
@@ -1332,7 +1356,7 @@ fn replace_by_displacement(
     // `AT_SYMLINK_NOFOLLOW` rather than by opening it: the question here is
     // which entry was moved, not whether waft may read it.
     let found = identity_at(parent, displaced_guard.name()).map(Ident);
-    let restore = match identify.after_lstat(&mut displaced_guard.state, found) {
+    let restore = match identify.after_lstat(found) {
         kernel::replace::Lstated::Done(done) => {
             return displaced.result(done.into_verdict(), temporary_guard, &displaced_guard);
         }
@@ -1342,7 +1366,7 @@ fn replace_by_displacement(
         kernel::replace::Lstated::Restore(restore) => restore,
         kernel::replace::Lstated::Pinned(pinned) => {
             let matches = ensure_open_snapshot_matches(verified, expected).is_ok();
-            match pinned.after_pinned(&mut displaced_guard.state, matches) {
+            match pinned.after_pinned(matches) {
                 // ... or it is that inode, rewritten in place: the same holds.
                 kernel::replace::DisplacedChecked::Restore(restore) => restore,
                 kernel::replace::DisplacedChecked::Publish(publication) => {
@@ -1352,9 +1376,7 @@ fn replace_by_displacement(
                         destination_name,
                         publication,
                     );
-                    let verdict = match published
-                        .after_publish(&mut temporary_guard.state, &mut displaced_guard.state)
-                    {
+                    let verdict = match published.after_publish(&mut temporary_guard.state) {
                         // The replacement is published and the displaced file
                         // is the one that was planned against: this is the
                         // only unlink on this path, and the removal re-proves
@@ -1373,7 +1395,7 @@ fn replace_by_displacement(
                             destination_name,
                             restore,
                         )
-                        .after_restore(&mut temporary_guard.state, &mut displaced_guard.state)
+                        .after_restore(&mut temporary_guard.state)
                         .into_verdict(),
                     };
                     return displaced.result(verdict, temporary_guard, &displaced_guard);
@@ -3832,6 +3854,108 @@ mod tests {
             error.to_string().contains("put back"),
             "the error must say the destination was restored, got: {error}"
         );
+    }
+
+    /// An unwinding panic after the destination has been moved aside and
+    /// before anything is published: the destination name is vacant, and the
+    /// displaced original is the only copy of the previous content. Nothing on
+    /// this path may delete it before the replacement is published and
+    /// verified, so the unwind removes only this run's own staging file and
+    /// leaves the original, untouched, under the name it was displaced to.
+    #[cfg(unix)]
+    #[test]
+    fn realfs_overwrite_keeps_the_displaced_original_when_displacement_unwinds() {
+        for strategy in [CopyStrategy::SimpleCopy, CopyStrategy::CowCopy] {
+            let tmp = TempDir::new().unwrap();
+            let (source_root, destination_root) = fixture(&tmp, "file.env", "new\n");
+            let dst = destination_root.join("file.env");
+            write(&dst, "old\n");
+            let planned = existing_snapshot(&dst);
+
+            let _hooks = publish_hooks::install(publish_hooks::Hooks {
+                exchange_unsupported: true,
+                after_destination_displaced: Some(Box::new(|| {
+                    panic!("injected panic after the destination was moved aside")
+                })),
+                ..publish_hooks::Hooks::default()
+            });
+
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = copy(
+                    &source_root,
+                    &destination_root,
+                    "file.env",
+                    strategy,
+                    &DestinationExpectation::ReplaceExisting(planned.clone()),
+                    &mut || Ok(()),
+                );
+            }));
+
+            assert!(panicked.is_err(), "the injected panic must unwind");
+            assert!(
+                !dst.exists(),
+                "nothing was published, so the destination name is still vacant"
+            );
+            let kept = displaced_files(&destination_root);
+            assert_eq!(kept.len(), 1, "the displaced original must survive");
+            assert_eq!(fs::read_to_string(&kept[0]).unwrap(), "old\n");
+            assert_eq!(
+                existing_snapshot(&kept[0]),
+                planned,
+                "the same inode, bytes, and mode survive under the displaced name"
+            );
+            assert!(
+                temporaries(&destination_root).is_empty(),
+                "this run's own staging file is still removed on the way out"
+            );
+            assert_eq!(fs::read_dir(&destination_root).unwrap().count(), 1);
+        }
+    }
+
+    /// The same rule inside the publication itself: the link fallback has
+    /// published the replacement and the run unwinds before that publication is
+    /// proved. The displaced original has not been verified as replaced, so it
+    /// is kept rather than deleted.
+    #[cfg(unix)]
+    #[test]
+    fn realfs_overwrite_keeps_the_displaced_original_when_publication_unwinds() {
+        let tmp = TempDir::new().unwrap();
+        let (source_root, destination_root) = fixture(&tmp, "file.env", "new\n");
+        let dst = destination_root.join("file.env");
+        write(&dst, "old\n");
+        let planned = existing_snapshot(&dst);
+
+        let _hooks = publish_hooks::install(publish_hooks::Hooks {
+            exchange_unsupported: true,
+            noreplace_unsupported: true,
+            after_link_published: Some(Box::new(|| {
+                panic!("injected panic before the publication was proved")
+            })),
+            ..publish_hooks::Hooks::default()
+        });
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = copy(
+                &source_root,
+                &destination_root,
+                "file.env",
+                CopyStrategy::SimpleCopy,
+                &DestinationExpectation::ReplaceExisting(planned.clone()),
+                &mut || Ok(()),
+            );
+        }));
+
+        assert!(panicked.is_err(), "the injected panic must unwind");
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "new\n");
+        let kept = displaced_files(&destination_root);
+        assert_eq!(kept.len(), 1, "the displaced original must survive");
+        assert_eq!(
+            existing_snapshot(&kept[0]),
+            planned,
+            "the same inode, bytes, and mode survive under the displaced name"
+        );
+        assert!(temporaries(&destination_root).is_empty());
+        assert_eq!(fs::read_dir(&destination_root).unwrap().count(), 2);
     }
 
     /// The guard's own rule, checked directly: an entry another process has

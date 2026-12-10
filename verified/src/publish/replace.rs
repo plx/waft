@@ -8,11 +8,13 @@
 //! ([`Exchange::after_destination_verified`]). From there every step is a
 //! typestate: production feeds back the answer to the probe or syscall the
 //! state names and receives the next state, so the answers can only be fed in
-//! the machine's order. The staging guard (and, on the displacement path, the
-//! displaced guard) is passed in by `&mut`, and this machine only ever
-//! disarms it; a guard's identity never changes. Every proven removal and
-//! no-clobber publication the machine hands out carries the state waiting for
-//! it, so its result can only be fed back to that state.
+//! the machine's order. The staging guard is passed in by `&mut`, and this
+//! machine only ever disarms it; a guard's identity never changes. On the
+//! displacement path the machine creates a guard for the displaced name
+//! disarmed, so it never owes a removal: the displaced name is unlinked only
+//! by the machine's own proven removal after publication (D2). Every proven
+//! removal and no-clobber publication the machine hands out carries the
+//! state waiting for it, so its result can only be fed back to that state.
 //!
 //! Every state carries the ghost trace of what was asked so far, with
 //! `safe` as part of its type invariant, and every finished record
@@ -46,7 +48,9 @@
 //!   the kernel's proven removal for `v`, only after the moved entry was
 //!   identified as `v` and the pinned descriptor read back as planned, and only
 //!   after the replacement was published; the only other unlink of the
-//!   displaced name is a restore's own link-fallback cleanup (D3/D4);
+//!   displaced name is a restore's own link-fallback cleanup (D3/D4). The
+//!   displaced name's guard is created disarmed and never armed, so it hands
+//!   out no removal of its own, before publication or after;
 //! * **D3/D4** anything else that was displaced is put back with a no-clobber
 //!   restore, never published over and never unlinked except by that
 //!   restore's own link cleanup; a failed publication is followed by exactly
@@ -1206,14 +1210,16 @@ impl<I: Identity> Aside<I> {
     }
 
     /// Feed the answer to `renameat(Dest, Displaced)`. On success the
-    /// displaced name gets a guard entitled to the planned inode.
+    /// displaced name gets a guard entitled to the planned inode, disarmed.
     ///
-    /// The guard is armed from here on, before the displaced entry has been
-    /// identified as `v`, as waft's guard always was: an unwinding panic before
-    /// the verdict would let its `Drop` remove `v` from the displaced name
-    /// while the destination name is vacant. That path is outside the model
-    /// (Verus does not model unwinding) and outside `safe`, whose entitlement
-    /// for the displaced name starts only at `verified_at`.
+    /// From here until the replacement is published the destination name is
+    /// vacant and the displaced name holds the only copy of the original, so
+    /// nothing may remove it: every failure puts it back or reports it. The
+    /// guard therefore owes no removal, and since a guard is never re-armed
+    /// its `drop_removal` never hands one out, whether production returns
+    /// early or unwinds (which Verus does not model). Once the replacement is
+    /// published, the removal of `v` from the displaced name is the machine's
+    /// own (`after_publish`), and it is in the trace.
     pub fn after_rename_aside<E>(self, moved: Result<(), E>) -> (r: Result<
         (Lstat<I>, GuardState<I>),
         E,
@@ -1225,7 +1231,7 @@ impl<I: Identity> Aside<I> {
                 &&& l.run() == self.run()
                 &&& g.name() == Name::Displaced
                 &&& g.ident() == self.run().verified
-                &&& g.is_armed()
+                &&& !g.is_armed()
             },
     {
         proof {
@@ -1280,15 +1286,11 @@ impl<I: Identity> Lstat<I> {
 
     /// Feed the displaced name's identity. Anything but the planned inode is
     /// put back; an unreadable name is kept and reported.
-    pub fn after_lstat<E>(self, displaced: &mut GuardState<I>, found: Result<I, E>) -> (r: Lstated<
-        I,
-        E,
-    >)
+    pub fn after_lstat<E>(self, found: Result<I, E>) -> (r: Lstated<I, E>)
         ensures
             r matches Lstated::Done(d) ==> {
                 &&& d.run() == self.run()
                 &&& (found matches Err(e) && d.verdict() == DisplaceVerdict::<E>::ReadBackFailed(e))
-                &&& !final(displaced).is_armed()
             },
             r matches Lstated::Restore(restore) ==> {
                 &&& found matches Ok(d)
@@ -1296,16 +1298,12 @@ impl<I: Identity> Lstat<I> {
                 &&& restore.then().run() == self.run()
                 &&& restore.from() == Name::Displaced
                 &&& restore.ident() == Some(d.ino())
-                &&& !final(displaced).is_armed()
             },
             r matches Lstated::Pinned(x) ==> {
                 &&& found matches Ok(d)
                 &&& Some(d.ino()) == self.run().verified
                 &&& x.run() == self.run()
-                &&& *final(displaced) == *old(displaced)
             },
-            final(displaced).name() == old(displaced).name(),
-            final(displaced).ident() == old(displaced).ident(),
     {
         proof {
             use_type_invariant(&self);
@@ -1322,7 +1320,6 @@ impl<I: Identity> Lstat<I> {
                     lemma_quiet_names(u, Name::Staging);
                     lemma_quiet_names(u, Name::Displaced);
                 }
-                displaced.disarm();
                 Lstated::Done(
                     DisplaceDone {
                         verdict: DisplaceVerdict::ReadBackFailed(error),
@@ -1350,7 +1347,6 @@ impl<I: Identity> Lstat<I> {
                         },
                     )
                 } else {
-                    displaced.disarm();
                     let restore = Restore {
                         v: self.v,
                         p: self.p,
@@ -1408,24 +1404,19 @@ impl<I: Identity> DisplacedPinned<I> {
     /// Feed whether the pinned descriptor still reads back as planned. If it
     /// does, the replacement is published next (entitled to clean up the
     /// run's own staging file); otherwise the displaced file is put back.
-    pub fn after_pinned(self, displaced: &mut GuardState<I>, matches: bool) -> (r:
-        DisplacedChecked<I>)
+    pub fn after_pinned(self, matches: bool) -> (r: DisplacedChecked<I>)
         ensures
             r is Publish <==> matches,
             r matches DisplacedChecked::Publish(publish) ==> {
                 &&& publish.then().run() == self.run()
                 &&& publish.from() == Name::Staging
                 &&& publish.ident() == self.run().own
-                &&& *final(displaced) == *old(displaced)
             },
             r matches DisplacedChecked::Restore(restore) ==> {
                 &&& restore.then().run() == self.run()
                 &&& restore.from() == Name::Displaced
                 &&& restore.ident() == self.run().verified
-                &&& !final(displaced).is_armed()
             },
-            final(displaced).name() == old(displaced).name(),
-            final(displaced).ident() == old(displaced).ident(),
     {
         proof {
             use_type_invariant(&self);
@@ -1448,7 +1439,6 @@ impl<I: Identity> DisplacedPinned<I> {
             };
             DisplacedChecked::Publish(NoReplace::new(self.own, publish))
         } else {
-            displaced.disarm();
             let restore = Restore {
                 v: self.v,
                 p: self.p,
@@ -1586,11 +1576,11 @@ impl<I: Identity> AwaitsPublication for Publish<I> {
 impl<I: Identity, E> NoReplaceDone<E, Publish<I>> {
     /// Feed back the publication of the replacement. Published: the staging
     /// guard is disarmed (its name is consumed or reported by the
-    /// publication), the displaced guard is disarmed, and the kernel's proven
-    /// removal of the displaced planned file is handed out. Not published:
-    /// the displaced file is put back, and both guards are left as they were.
-    pub fn after_publish(self, guard: &mut GuardState<I>, displaced: &mut GuardState<I>) -> (r:
-        PublishedStep<I, E>)
+    /// publication), and the kernel's proven removal of the displaced planned
+    /// file is handed out — the first and only point at which anything may
+    /// remove it. Not published: the displaced file is put back, and the
+    /// staging guard is left as it was.
+    pub fn after_publish(self, guard: &mut GuardState<I>) -> (r: PublishedStep<I, E>)
         ensures
             r is Cleanup <==> self.result() is Ok,
             r matches PublishedStep::Cleanup(removal) ==> {
@@ -1599,7 +1589,6 @@ impl<I: Identity, E> NoReplaceDone<E, Publish<I>> {
                 &&& removal.name() == Name::Displaced
                 &&& removal.ident() == self.then().run().verified
                 &&& !final(guard).is_armed()
-                &&& !final(displaced).is_armed()
             },
             r matches PublishedStep::Restore(restore) ==> {
                 &&& restore.then().run() == self.then().run()
@@ -1607,12 +1596,9 @@ impl<I: Identity, E> NoReplaceDone<E, Publish<I>> {
                 &&& restore.from() == Name::Displaced
                 &&& restore.ident() == self.then().run().verified
                 &&& *final(guard) == *old(guard)
-                &&& *final(displaced) == *old(displaced)
             },
             final(guard).name() == old(guard).name(),
             final(guard).ident() == old(guard).ident(),
-            final(displaced).name() == old(displaced).name(),
-            final(displaced).ident() == old(displaced).ident(),
     {
         let ghost b = self.trace();
         let ghost ident = self.ident();
@@ -1637,7 +1623,6 @@ impl<I: Identity, E> NoReplaceDone<E, Publish<I>> {
         match result {
             Ok(staging) => {
                 guard.disarm();
-                displaced.disarm();
                 let ghost v = state.v.ino();
                 let cleanup = Cleanup { v: Ghost(v), staging, trace: Ghost(u), run: state.run };
                 PublishedStep::Cleanup(ProvenRemoval::new(Some(state.v), cleanup))
@@ -1802,12 +1787,10 @@ impl<I: Identity, E> AwaitsPublication for RestoreAfterFailure<I, E> {
 
 impl<I: Identity, E> NoReplaceDone<E, RestoreAfterFailure<I, E>> {
     /// Feed back the restore of the displaced planned file after the
-    /// replacement could not be published. Restored: the displaced guard is
-    /// disarmed (its name was consumed or is reported) and the staging guard
-    /// stays armed, since the replacement was never published. Not restored:
-    /// both are disarmed and both files are kept.
-    pub fn after_restore(self, guard: &mut GuardState<I>, displaced: &mut GuardState<I>) -> (d:
-        DisplaceDone<E>)
+    /// replacement could not be published. Restored: the staging guard stays
+    /// armed, since the replacement was never published. Not restored: the
+    /// staging guard is disarmed and both files are kept.
+    pub fn after_restore(self, guard: &mut GuardState<I>) -> (d: DisplaceDone<E>)
         ensures
             d.run() == self.then().run(),
             self.result() matches Ok(p) ==> {
@@ -1815,7 +1798,6 @@ impl<I: Identity, E> NoReplaceDone<E, RestoreAfterFailure<I, E>> {
                     publish: self.then().publish_error(),
                     left: left_behind(p),
                 }
-                &&& !final(displaced).is_armed()
                 &&& *final(guard) == *old(guard)
             },
             self.result() matches Err(e) ==> {
@@ -1823,13 +1805,10 @@ impl<I: Identity, E> NoReplaceDone<E, RestoreAfterFailure<I, E>> {
                     publish: self.then().publish_error(),
                     restore: e,
                 }
-                &&& !final(displaced).is_armed()
                 &&& !final(guard).is_armed()
             },
             final(guard).name() == old(guard).name(),
             final(guard).ident() == old(guard).ident(),
-            final(displaced).name() == old(displaced).name(),
-            final(displaced).ident() == old(displaced).ident(),
     {
         let ghost b = self.trace();
         let ghost ident = self.ident();
@@ -1847,7 +1826,6 @@ impl<I: Identity, E> NoReplaceDone<E, RestoreAfterFailure<I, E>> {
         }
         let verdict = match result {
             Ok(restored) => {
-                displaced.disarm();
                 let left = match restored {
                     Published::Consumed => None,
                     Published::LeftBehind(left) => Some(left),
@@ -1856,7 +1834,6 @@ impl<I: Identity, E> NoReplaceDone<E, RestoreAfterFailure<I, E>> {
             },
             Err(restore_error) => {
                 guard.disarm();
-                displaced.disarm();
                 DisplaceVerdict::PublishFailedStranded {
                     publish: state.publish_error,
                     restore: restore_error,
