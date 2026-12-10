@@ -20,3 +20,5 @@ groups cover:
 - Validation of large rule files, including duplicate/shadowed-negation lint
   scans.
 - Copy planning as eligible path count and path depth grow.
+- Context resolution (`resolve_context` for `copy`) as the number of listed
+  worktrees grows, with an in-memory Git backend.

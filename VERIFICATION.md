@@ -371,11 +371,15 @@ repository, and which target a `.git` file names.
   kernel with the former std-based parse.*
 
 **Assumed, not proved**
-- `PathIdentities` gives equal keys exactly to `Path`-equal paths
-  (unit-tested). Records are `list_worktrees` output in order; each toplevel
-  is `show_toplevel`'s answer for the argument its variant names; both
-  backends flag only the first record as main (proved for the CLI parser by
-  `git_parse::parse_worktree_list`, by construction in the gix backend).
+- `PathIdentities` gives equal keys exactly to `Path`-equal paths: it
+  interns through a `HashMap<PathBuf, usize>`, assigning keys in insertion
+  order, so it relies on std's `Hash` for `Path` agreeing with its
+  component-wise `Eq` (unit-tested, including equivalent spellings and
+  agreement with the former linear-search interning). Records are
+  `list_worktrees` output in order; each toplevel is `show_toplevel`'s answer
+  for the argument its variant names; both backends flag only the first
+  record as main (proved for the CLI parser by `git_parse::parse_worktree_list`,
+  by construction in the gix backend).
   `Cli::command_kind`'s subcommand match and the `CommandKind` conversions in
   `src/context.rs` mirror the enums (unit-tested).
 - `ProcessConfigPath` classifies `std::env::var` faithfully; `FsBoundaryProbes`
@@ -396,10 +400,10 @@ repository, and which target a `.git` file names.
 - Working directory, `-C`, the probe path and the Git query order, which puts
   Git and `select_main` errors before root errors: I/O glue; the query plan
   could become a kernel behind an oracle.
-- `PathIdentities` (could move into a kernel behind a path-equality oracle),
-  mapping verdicts to `Error`, clap, `effective_directory`,
-  `canonicalize_parent`, and the `strip_prefix` re-run and join: glue over
-  std.
+- `PathIdentities` (hash-map interning; could move into a kernel behind a
+  path-equality oracle), mapping verdicts to `Error`, clap,
+  `effective_directory`, `canonicalize_parent`, and the `strip_prefix` re-run
+  and join: glue over std.
 - Loading the chosen config file (a `--config` or variable path is resolved
   against the `-C` directory), and calling `user_config_path` only for
   `DefaultLocation`: glue; no theorem links `cli_policy` to
