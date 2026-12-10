@@ -56,8 +56,10 @@ symlink_policy = "follow" # follow | ignore | error
 # - "tooling-v1": apply built-in exclusions listed below
 builtin_set = "none" # none | tooling-v1
 
-# Additional repo-relative glob excludes applied after worktreeinclude selection.
-# Repeatable and mergeable.
+# Additional excludes applied after worktreeinclude selection, in .gitignore
+# syntax relative to the source worktree root. Arrays append across layers.
+# A negated pattern ("!pattern") follows Git and applies only to other `extra`
+# patterns; see "Exclusion semantics" below.
 extra = []
 
 # If true, `extra` replaces inherited `extra` values from lower-precedence layers.
@@ -79,6 +81,29 @@ Built-in set `tooling-v1` (draft list):
 - `.entire/`
 - `.pi/`
 
+### Exclusion semantics
+
+The built-in set and the `extra` patterns are evaluated by separate
+`.gitignore`-style matchers. Each asks about the candidate file and then each
+directory above it, up to but not including the source worktree root. A file is
+excluded when either matcher excludes the file or any of those directories.
+
+Negation in `extra`:
+
+- Within one file or directory, the last matching `extra` pattern decides, as in
+  a `.gitignore`: `*.log` then `!keep.log` keeps `keep.log`.
+- A negation cannot re-include anything below an excluded directory, because
+  Git does not descend into one: `logs/` then `!logs/keep.md` keeps nothing
+  under `logs/`, while `logs/*` then `!logs/keep.md` keeps `logs/keep.md`.
+- A negation never reaches the built-in set. With `tooling-v1` active, no
+  `extra` pattern (including `!*`) re-includes a path under `.claude/`,
+  `.conductor/`, or any other guarded directory; select `builtin_set = "none"`
+  in a layer of higher precedence to turn the set off.
+- `extra` arrays append in precedence order (user, project, environment, CLI),
+  so a negation from one layer cannot override a pattern contributed by a
+  later layer. A repository-committed `.waft.toml` therefore cannot negate a
+  `WAFT_EXTRA_EXCLUDE` or `--extra-exclude` pattern.
+
 ## CLI Flags (Draft)
 
 ```text
@@ -89,7 +114,7 @@ Built-in set `tooling-v1` (draft list):
 --worktreeinclude-symlink-policy <follow|ignore|error>
 
 --builtin-exclude-set <none|tooling-v1>
---extra-exclude <GLOB>                # repeatable
+--extra-exclude <GLOB>                # repeatable; .gitignore syntax
 --replace-extra-excludes              # boolean
 
 --config <PATH>                       # optional explicit config file

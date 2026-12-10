@@ -10,16 +10,81 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Upgrade `gix` from 0.89 to 0.91, which replaces `faster-hex` 0.10 with 2.1
   and so drops `heapless` 0.8.0 and its nine unsound advisories
-  (RUSTSEC-2026-0574 to RUSTSEC-2026-0582) from the dependency tree.
+  (RUSTSEC-2026-0574 to RUSTSEC-2026-0582) from the dependency tree. The
+  temporary `cargo audit` ignores for them are removed.
 - Update `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
   RUSTSEC-2026-0659) and `rustix` to 1.1.6 (RUSTSEC-2026-0486), and replace
   the yanked `serde` 1.0.229 and `pin-project-lite` 0.2.17 with 1.0.230 and
   0.2.19.
+- Stop negated extra excludes from re-including paths the built-in exclusion
+  set guards. The built-in set and the extras shared one matcher in which a
+  path's own `!pattern` was consulted before its excluded parent directory, so
+  `--extra-exclude '!*'`, or `extra = ["!*"]` in a repository-committed
+  `.waft.toml`, re-included everything `tooling-v1` withholds (`.claude/`,
+  `.conductor/`, `.git/`, ...) even when `--builtin-exclude-set tooling-v1` was
+  given on the command line. The built-in set is now its own matcher, which no
+  extra can negate.
+- Treat every file under a sparse index's directory entry as tracked in the
+  default `gix` backend. A sparse index stores tracked files outside the
+  sparse-checkout cone as one directory entry, which the `gix` backend read as
+  a single name: it could select a tracked file recreated there, copy it onto
+  the tracked path in a destination, and replace a recreated tracked
+  destination file under `--overwrite`. The backend now expands those entries
+  from their trees, as `git ls-files` does for the `cli` backend.
 
 ### Changed
 
 - Raise the minimum supported Rust version from 1.90 to 1.95, which `gix`
   0.91 requires. The pinned toolchain and CI move to Rust 1.95.0.
+- Extra excludes follow Git's exclude semantics. A negated extra overrides
+  earlier extras matching the same file or directory, but no longer
+  re-includes a path below an excluded directory: `logs/` followed by
+  `!logs/keep.md` now keeps nothing under `logs/` (write `logs/*` instead). A
+  negation from a lower-precedence layer, such as a project `.waft.toml`, can
+  therefore no longer re-include a file under a directory excluded by
+  `WAFT_EXTRA_EXCLUDE` or `--extra-exclude`.
+- Exclusion patterns are no longer matched against the source worktree root
+  itself, as in Git. Patterns that match only the root, such as `/`, `*/` or
+  `**/`, previously excluded every file at the top of the worktree; `*/` and
+  `**/` now exclude only files inside directories, and `/` excludes nothing.
+- Library API: `policy_filter::build_excluder` and `build_excluder_with_case`
+  return an `Excluder` (separate built-in and extra matchers) instead of a
+  single `ignore::gitignore::Gitignore`, and no longer take a source root.
+  Patterns match the repository-relative candidate path for any `source_root`
+  passed to `filter_paths`, including a relative one.
+
+### Added
+
+- Verus-verified decision kernels in a new workspace crate, `waft-verified`.
+  Path normalization, context resolution, configuration policy, validation,
+  the Git backend, the rule engine, planning, execution and the index lock,
+  file checks, and the Unix publication protocols now make their main
+  decisions through machine-checked code. Where calling a kernel directly
+  would be much slower than the code it replaced, production keeps the
+  standard-library operation and debug builds check it against the verified
+  kernel; today this applies only to the remaining-file subtraction in
+  eligibility grouping. CI verifies the crate with a pinned Verus release
+  (`just check-verus`). [VERIFICATION.md](VERIFICATION.md) records what is
+  proved, what is only tested against a verified reference, what is assumed,
+  and what remains unverified, and release archives include it.
+
+### Fixed
+
+- Normalizing a path against a repository root that has no name (for example
+  `../x` against `/`) returns the "outside the repository root" error instead
+  of panicking.
+- Stop panicking (exit 101) when any environment variable's name or value is
+  not valid Unicode. Variables outside the `WAFT_` prefix are now ignored
+  whatever their encoding, and a `WAFT_*` name or value that is not valid
+  Unicode, `WAFT_CONFIG_PATH` included, is a configuration error. `--isolated`
+  runs were not affected.
+- When `--overwrite` falls back to moving the destination aside (filesystems
+  that cannot exchange two names), an unwinding panic before the replacement
+  is published and verified now keeps the original under its
+  `.waft-copy-*.displaced` name. Its cleanup guard used to be armed from the
+  moment the destination was moved aside and could have deleted the original
+  while the destination name was vacant. No panic is known to reach that
+  window.
 
 ## [0.1.0](https://github.com/plx/waft/releases/tag/v0.1.0) - 2026-09-07
 

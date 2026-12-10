@@ -1308,3 +1308,193 @@ fn case_sensitivity_is_resolved_once_per_backend_instance() {
         let _ = std::fs::remove_file(repo.path().join("other.txt"));
     }
 }
+
+fn git_stdout(dir: &Path, args: &[&str]) -> String {
+    let output = support::git_command()
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("failed to run git");
+    assert!(
+        output.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// Narrow `worktree` to the cone `keep/` with a sparse index, and check that
+/// Git really stored `excluded/` as one sparse directory entry: otherwise the
+/// tests below would pass without exercising sparse-index reading at all.
+fn sparse_checkout_keep_only(worktree: &Path) {
+    git(
+        worktree,
+        &["sparse-checkout", "set", "--cone", "--sparse-index", "keep"],
+    );
+    let sparse_listing = git_stdout(worktree, &["ls-files", "--sparse"]);
+    assert!(
+        sparse_listing.lines().any(|line| line == "excluded/"),
+        "expected a sparse directory entry for excluded/, got:\n{sparse_listing}"
+    );
+}
+
+/// A repository whose `keep/k.txt` is in the sparse-checkout cone, ignoring
+/// and selecting `*.env`.
+fn make_repo_with_sparse_cone_base() -> TempDir {
+    let repo = make_repo();
+    std::fs::create_dir(repo.path().join("keep")).unwrap();
+    std::fs::write(repo.path().join("keep/k.txt"), "k\n").unwrap();
+    std::fs::write(repo.path().join(".gitignore"), "*.env\n").unwrap();
+    std::fs::write(repo.path().join(".worktreeinclude"), "*.env\n").unwrap();
+    git(
+        repo.path(),
+        &["add", "keep/k.txt", ".gitignore", ".worktreeinclude"],
+    );
+    git(repo.path(), &["commit", "-m", "base"]);
+    repo
+}
+
+/// In a sparse index, tracked files outside the cone are stored as one
+/// sparse directory entry (`excluded/`) rather than per-file entries. A user
+/// can still recreate such a file, but it remains tracked: neither backend
+/// may select it, and copying must leave the tracked path in a destination
+/// alone.
+#[test]
+fn sparse_index_tracked_files_outside_the_cone_are_never_selected_by_either_backend() {
+    use waft::path::RepoRelPath;
+
+    let repo = make_repo_with_sparse_cone_base();
+    std::fs::create_dir(repo.path().join("excluded")).unwrap();
+    std::fs::write(repo.path().join("excluded/t.env"), "tracked\n").unwrap();
+    git(repo.path(), &["add", "-f", "excluded/t.env"]);
+    git(repo.path(), &["commit", "-m", "track a selected name"]);
+
+    sparse_checkout_keep_only(repo.path());
+    assert!(
+        !repo.path().join("excluded/t.env").exists(),
+        "sparse checkout removes files outside the cone"
+    );
+    std::fs::create_dir_all(repo.path().join("excluded")).unwrap();
+    std::fs::write(repo.path().join("excluded/t.env"), "local edit\n").unwrap();
+    std::fs::write(repo.path().join("other.env"), "untracked\n").unwrap();
+
+    let tracked = RepoRelPath::normalize(Path::new("excluded/t.env"), repo.path()).unwrap();
+    let untracked = RepoRelPath::normalize(Path::new("other.env"), repo.path()).unwrap();
+    for backend in [
+        &GitGix::new() as &dyn GitBackend,
+        &GitCli::new() as &dyn GitBackend,
+    ] {
+        let answer = backend
+            .tracked_paths(repo.path(), &[tracked.clone(), untracked.clone()])
+            .unwrap();
+        assert_eq!(answer, std::collections::HashSet::from([tracked.clone()]));
+    }
+
+    let source = repo.path().to_string_lossy().to_string();
+    let worktrees = TempDir::new().unwrap();
+    for backend in ["gix", "cli"] {
+        let list = run_waft(repo.path(), backend, &["list", "--source", &source]);
+        assert!(
+            list.status.success(),
+            "{backend} list failed: {}",
+            String::from_utf8_lossy(&list.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&list.stdout),
+            "other.env\n",
+            "{backend} must not select a file tracked under a sparse directory"
+        );
+
+        let dest = worktrees.path().join(format!("wt-{backend}"));
+        git(
+            repo.path(),
+            &["worktree", "add", "--detach", dest.to_str().unwrap()],
+        );
+        let copy = run_waft(
+            repo.path(),
+            backend,
+            &[
+                "copy",
+                "--source",
+                &source,
+                "--dest",
+                dest.to_str().unwrap(),
+            ],
+        );
+        let stdout = String::from_utf8_lossy(&copy.stdout);
+        let stderr = String::from_utf8_lossy(&copy.stderr);
+        assert!(
+            copy.status.success(),
+            "{backend} copy failed: {stdout}{stderr}"
+        );
+        assert!(
+            !stdout.contains("excluded/t.env") && !stderr.contains("excluded/t.env"),
+            "{backend} planned a copy of a tracked file:\n{stdout}{stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("other.env")).unwrap(),
+            "untracked\n"
+        );
+        assert_ne!(
+            std::fs::read_to_string(dest.join("excluded/t.env")).ok(),
+            Some("local edit\n".to_string()),
+            "{backend} wrote the source's copy over a tracked destination path"
+        );
+    }
+}
+
+/// The destination side of the same rule: when the source does not track a
+/// name but the destination tracks it under a sparse directory entry, the
+/// planner and the executor's under-lock recheck must both see it as tracked,
+/// so even `--overwrite` leaves a recreated destination file untouched.
+#[test]
+fn copy_never_replaces_a_destination_file_tracked_under_a_sparse_directory() {
+    for backend in ["gix", "cli"] {
+        let repo = make_repo_with_sparse_cone_base();
+        let worktrees = TempDir::new().unwrap();
+        let dest = worktrees.path().join("wt");
+        git(
+            repo.path(),
+            &["worktree", "add", "--detach", dest.to_str().unwrap()],
+        );
+        std::fs::create_dir(dest.join("excluded")).unwrap();
+        std::fs::write(dest.join("excluded/t.env"), "tracked\n").unwrap();
+        git(&dest, &["add", "-f", "excluded/t.env"]);
+        git(&dest, &["commit", "-m", "track a selected name in dest"]);
+
+        sparse_checkout_keep_only(&dest);
+        std::fs::create_dir_all(dest.join("excluded")).unwrap();
+        std::fs::write(dest.join("excluded/t.env"), "dest edit\n").unwrap();
+
+        // Untracked and ignored in the source, so the source selects it.
+        std::fs::create_dir(repo.path().join("excluded")).unwrap();
+        std::fs::write(repo.path().join("excluded/t.env"), "source\n").unwrap();
+
+        let source = repo.path().to_string_lossy().to_string();
+        let copy = run_waft(
+            repo.path(),
+            backend,
+            &[
+                "copy",
+                "--overwrite",
+                "--source",
+                &source,
+                "--dest",
+                dest.to_str().unwrap(),
+            ],
+        );
+        let stderr = String::from_utf8_lossy(&copy.stderr);
+        assert!(copy.status.success(), "{backend} copy failed: {stderr}");
+        assert!(
+            stderr.contains("skip: excluded/t.env (tracked conflict)"),
+            "{backend} did not report the tracked conflict:\n{stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("excluded/t.env")).unwrap(),
+            "dest edit\n",
+            "{backend} replaced a file tracked under a sparse directory"
+        );
+    }
+}
