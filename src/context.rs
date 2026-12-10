@@ -9,6 +9,7 @@
 //!   current, but `copy` requires `--dest`.
 //! - `copy` rejects source == dest and destinations outside the worktree family.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use waft_verified::context as kernel;
@@ -217,22 +218,28 @@ pub(crate) fn command_kind_from_kernel(command: kernel::CommandKind) -> CommandK
 /// Identity keys for paths under `Path` equality.
 ///
 /// `Path` equality compares component sequences, so it is an equivalence
-/// relation, and interning by linear search gives two paths the same key
-/// exactly when they compare equal. The verified context kernel relies on
-/// this: it compares keys where this module used to compare `PathBuf`s.
+/// relation, and `Path`'s `Hash` agrees with it (equivalent spellings such as
+/// `/repo/main/` and `/repo/./main` hash alike). Interning through a hash map
+/// keyed by `PathBuf` therefore gives two paths the same key exactly when they
+/// compare equal, in expected constant time per lookup. Keys are assigned in
+/// insertion order (`0, 1, 2, ...`), the same keys the former linear search
+/// produced. The verified context kernel relies on this: it compares keys
+/// where this module used to compare `PathBuf`s.
 #[derive(Default)]
 struct PathIdentities {
-    seen: Vec<PathBuf>,
+    keys: HashMap<PathBuf, usize>,
 }
 
 impl PathIdentities {
-    /// The key of `path`: the index of the first interned path equal to it.
+    /// The key of `path`: the number of distinct paths interned before the
+    /// first path equal to it.
     fn key(&mut self, path: &Path) -> usize {
-        if let Some(index) = self.seen.iter().position(|seen| seen.as_path() == path) {
-            return index;
+        if let Some(&key) = self.keys.get(path) {
+            return key;
         }
-        self.seen.push(path.to_path_buf());
-        self.seen.len() - 1
+        let key = self.keys.len();
+        self.keys.insert(path.to_path_buf(), key);
+        key
     }
 
     /// Pair an owned path with its key.
@@ -281,6 +288,8 @@ mod tests {
     struct MockGit {
         worktrees: Vec<WorktreeRecord>,
         ignore_case: bool,
+        /// Answer `show_toplevel` with its input, spelled as given.
+        echo_toplevel: bool,
     }
 
     impl MockGit {
@@ -288,12 +297,23 @@ mod tests {
             Self {
                 worktrees,
                 ignore_case: false,
+                echo_toplevel: false,
+            }
+        }
+
+        fn echoing(worktrees: Vec<WorktreeRecord>) -> Self {
+            Self {
+                echo_toplevel: true,
+                ..Self::new(worktrees)
             }
         }
     }
 
     impl GitBackend for MockGit {
         fn show_toplevel(&self, path: &Path) -> Result<PathBuf> {
+            if self.echo_toplevel {
+                return Ok(path.to_path_buf());
+            }
             // Return the matching worktree root for the given path
             for wt in &self.worktrees {
                 if path.starts_with(&wt.path) || path == wt.path {
@@ -502,6 +522,178 @@ mod tests {
         assert_eq!(observed.key, a);
         // The observation keeps the exact spelling it was given.
         assert_eq!(observed.path.as_os_str(), "/repo/main/");
+    }
+
+    /// The interning the hash map replaced: the index of the first earlier
+    /// path that compares equal, else the next index.
+    fn linear_reference_keys(paths: &[&Path]) -> Vec<usize> {
+        let mut seen: Vec<&Path> = Vec::new();
+        paths
+            .iter()
+            .map(|path| match seen.iter().position(|s| s == path) {
+                Some(index) => index,
+                None => {
+                    seen.push(path);
+                    seen.len() - 1
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn path_identities_agree_with_linear_interning() {
+        let spellings = [
+            "/repo/main",
+            "/repo/linked",
+            "/repo/main/",
+            "/repo//linked",
+            "/repo/./main",
+            "/repo/main/..",
+            "/repo/main/../",
+            "repo/main",
+            "./repo/main",
+            "/repo/Main",
+            "/repo/linked/.",
+            "/",
+            "//",
+            "/repo/main",
+        ];
+        let paths: Vec<&Path> = spellings.iter().map(Path::new).collect();
+        let mut ids = PathIdentities::default();
+        let keys: Vec<usize> = paths.iter().map(|p| ids.key(p)).collect();
+        assert_eq!(keys, linear_reference_keys(&paths));
+        // Keys are equal exactly when the paths are equal.
+        for (i, a) in paths.iter().enumerate() {
+            for (j, b) in paths.iter().enumerate() {
+                assert_eq!(keys[i] == keys[j], a == b, "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn path_identities_assign_insertion_order_keys() {
+        let paths: Vec<PathBuf> = (0..2_000)
+            .map(|i| PathBuf::from(format!("/home/agent/projects/worktrees/task-{i:05}")))
+            .collect();
+        let mut ids = PathIdentities::default();
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(ids.key(path), i);
+        }
+        // Re-interning, in any order and spelling, returns the first key.
+        for (i, path) in paths.iter().enumerate().rev() {
+            assert_eq!(ids.key(&path.join(".")), i);
+        }
+        assert_eq!(ids.key(Path::new("/elsewhere")), paths.len());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_identities_follow_windows_path_equality() {
+        let spellings = [
+            r"C:\repo\main",
+            "C:/repo/main",
+            r"C:\repo/main\",
+            r"C:\repo\.\main",
+            r"C:\repo\linked",
+            r"\\?\C:\repo\main",
+            r"D:\repo\main",
+        ];
+        let paths: Vec<&Path> = spellings.iter().map(Path::new).collect();
+        let mut ids = PathIdentities::default();
+        let keys: Vec<usize> = paths.iter().map(|p| ids.key(p)).collect();
+        assert_eq!(keys, linear_reference_keys(&paths));
+        assert_eq!(keys[0], keys[1]);
+        assert_eq!(keys[0], keys[2]);
+        assert_eq!(keys[0], keys[3]);
+    }
+
+    fn many_worktrees(count: usize) -> Vec<WorktreeRecord> {
+        (0..count)
+            .map(|i| WorktreeRecord {
+                path: test_path(&format!("worktrees/task-{i:05}")),
+                is_main: i == 0,
+                is_bare: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn large_family_resolves_first_and_last_records_in_order() {
+        let worktrees = many_worktrees(5_000);
+        let main = worktrees[0].path.clone();
+        let last = worktrees[worktrees.len() - 1].path.clone();
+        let git = MockGit::echoing(worktrees.clone());
+        let ctx = resolve_context(&git, Some(&main), Some(&last), None, CommandKind::Copy).unwrap();
+        assert_eq!(ctx.source_root, main);
+        assert_eq!(ctx.dest_root, Some(last));
+        assert_eq!(ctx.main_worktree, main);
+        let order: Vec<PathBuf> = worktrees.into_iter().map(|w| w.path).collect();
+        assert_eq!(ctx.known_worktrees, order);
+    }
+
+    #[test]
+    fn equivalent_spelling_of_a_worktree_is_the_same_worktree() {
+        let worktrees = many_worktrees(64);
+        let main = worktrees[0].path.clone();
+        let linked = worktrees[40].path.clone();
+        // A toplevel answer spelled differently from `list_worktrees` output
+        // still identifies that worktree, and keeps the spelling Git gave.
+        let respelled = PathBuf::from(format!("{}/", linked.display()));
+        assert_eq!(respelled, linked);
+        assert_ne!(respelled.as_os_str(), linked.as_os_str());
+        let git = MockGit::echoing(worktrees);
+        let ctx =
+            resolve_context(&git, Some(&main), Some(&respelled), None, CommandKind::Copy).unwrap();
+        assert_eq!(ctx.source_root, main);
+        assert_eq!(
+            ctx.dest_root.as_deref().map(Path::as_os_str),
+            Some(respelled.as_os_str())
+        );
+
+        // The same main, respelled, is rejected as the same root.
+        let main_respelled = main.join(".");
+        let err = resolve_context(
+            &git,
+            Some(&main),
+            Some(&main_respelled),
+            None,
+            CommandKind::Copy,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::SameSourceAndDest { .. }), "{err}");
+    }
+
+    #[test]
+    fn duplicate_listed_worktree_keeps_error_precedence() {
+        // A family whose last record respells the main worktree: copying
+        // from main into it is still "same source and destination", which
+        // the kernel checks before family membership.
+        let mut worktrees = many_worktrees(100);
+        let main = worktrees[0].path.clone();
+        worktrees.push(WorktreeRecord {
+            path: main.join("."),
+            is_main: false,
+            is_bare: false,
+        });
+        let git = MockGit::echoing(worktrees);
+        let err = resolve_context(
+            &git,
+            Some(&main),
+            Some(&main.join(".")),
+            None,
+            CommandKind::Copy,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::SameSourceAndDest { .. }), "{err}");
+        // A linked source is rejected before any later check.
+        let linked = test_path("worktrees/task-00050");
+        let err =
+            resolve_context(&git, Some(&linked), Some(&main), None, CommandKind::Copy).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("copy source must be the main worktree"),
+            "{err}"
+        );
     }
 
     #[test]

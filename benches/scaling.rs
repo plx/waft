@@ -9,6 +9,7 @@ use std::time::Duration;
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use tempfile::TempDir;
 use waft::config::{CopyStrategy, SymlinkPolicy, WorktreeincludeSemantics};
+use waft::context::{CommandKind, resolve_context};
 use waft::eligibility_groups::EligibilityGroups;
 use waft::error::Result as WaftResult;
 use waft::fs::{CopyFileRequest, FileSystem};
@@ -21,6 +22,7 @@ const RULE_SIZES: &[usize] = &[16, 64, 256, 1_024];
 const DEPTH_SIZES: &[usize] = &[4, 16, 64, 128];
 const VALIDATION_SIZES: &[usize] = &[64, 256, 1_024];
 const PLANNER_SIZES: &[usize] = &[128, 512, 2_048, 8_192];
+const WORKTREE_SIZES: &[usize] = &[100, 1_000, 5_000, 10_000];
 
 fn criterion_config() -> Criterion {
     Criterion::default()
@@ -724,6 +726,113 @@ fn bench_checked_manifest_execution(c: &mut Criterion) {
     group.finish();
 }
 
+/// In-memory worktree family for context resolution: `list_worktrees`
+/// returns every record, `show_toplevel` echoes its input and the checkout
+/// does not fold case. Nothing else is called.
+struct WorktreeFamilyGit {
+    worktrees: Vec<WorktreeRecord>,
+}
+
+impl WorktreeFamilyGit {
+    fn new(count: usize) -> Self {
+        let worktrees = (0..count)
+            .map(|i| WorktreeRecord {
+                path: PathBuf::from(format!("/home/agent/projects/worktrees/task-{i:05}")),
+                is_main: i == 0,
+                is_bare: false,
+            })
+            .collect();
+        Self { worktrees }
+    }
+}
+
+impl GitBackend for WorktreeFamilyGit {
+    fn show_toplevel(&self, path: &Path) -> WaftResult<PathBuf> {
+        Ok(path.to_path_buf())
+    }
+
+    fn list_worktrees(&self, _source_root: &Path) -> WaftResult<Vec<WorktreeRecord>> {
+        Ok(self.worktrees.clone())
+    }
+
+    fn tracked_paths(
+        &self,
+        _source_root: &Path,
+        _paths: &[RepoRelPath],
+    ) -> WaftResult<HashSet<RepoRelPath>> {
+        unreachable!("context benchmark only resolves roots")
+    }
+
+    fn gitlinks(&self, _source_root: &Path) -> WaftResult<HashSet<String>> {
+        unreachable!("context benchmark only resolves roots")
+    }
+
+    fn check_ignore(
+        &self,
+        _source_root: &Path,
+        _paths: &[RepoRelPath],
+    ) -> WaftResult<Vec<IgnoreCheckRecord>> {
+        unreachable!("context benchmark only resolves roots")
+    }
+
+    fn list_worktreeinclude_candidates(
+        &self,
+        _source_root: &Path,
+        _semantics: WorktreeincludeSemantics,
+        _symlink_policy: SymlinkPolicy,
+    ) -> WaftResult<Vec<RepoRelPath>> {
+        unreachable!("context benchmark only resolves roots")
+    }
+
+    fn list_ignored_untracked(&self, _source_root: &Path) -> WaftResult<Vec<RepoRelPath>> {
+        unreachable!("context benchmark only resolves roots")
+    }
+
+    fn worktreeinclude_exists_anywhere(
+        &self,
+        _source_root: &Path,
+        _symlink_policy: SymlinkPolicy,
+    ) -> WaftResult<bool> {
+        unreachable!("context benchmark only resolves roots")
+    }
+
+    fn read_bool_config(&self, _source_root: &Path, _key: &str) -> WaftResult<bool> {
+        Ok(false)
+    }
+
+    fn read_config(&self, _source_root: &Path, _key: &str) -> WaftResult<Option<String>> {
+        Ok(None)
+    }
+}
+
+/// Context resolution as the worktree family grows: copy from the first
+/// (main) record into the last. Every record is interned once, so this
+/// exposes any per-record cost that grows with the family (issue #71).
+fn bench_context_resolution(c: &mut Criterion) {
+    let mut group = c.benchmark_group("context/worktree_count");
+    for &count in WORKTREE_SIZES {
+        let git = WorktreeFamilyGit::new(count);
+        let source = git.worktrees[0].path.clone();
+        let dest = git.worktrees[count - 1].path.clone();
+        group.throughput(Throughput::Elements(count as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(count), &count, |b, _| {
+            b.iter(|| {
+                let ctx = resolve_context(
+                    black_box(&git),
+                    Some(source.as_path()),
+                    Some(dest.as_path()),
+                    None,
+                    CommandKind::Copy,
+                )
+                .unwrap();
+                assert_eq!(ctx.dest_root.as_deref(), Some(dest.as_path()));
+                black_box(ctx)
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group! {
     name = benches;
     config = criterion_config();
@@ -733,6 +842,7 @@ criterion_group! {
         bench_candidate_enumeration,
         bench_validation,
         bench_planner,
-        bench_checked_manifest_execution
+        bench_checked_manifest_execution,
+        bench_context_resolution
 }
 criterion_main!(benches);
