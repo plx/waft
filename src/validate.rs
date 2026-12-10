@@ -1005,12 +1005,363 @@ mod tests {
             "x\r\ny\r\nx\r\n",
             "a/\nb/\n!b/c\n!a/c\n",
             "!\n!\n#\n\n\n",
+            // Blocks of one repeated pattern, then another.
+            "a.env\na.env\na.env\nb.env\nb.env\nb.env\na.env\n",
+            // Alternating duplicates.
+            "a\nb\na\nb\na\nb\n",
+            // Comments and blanks before and between first occurrences.
+            "# a\n\n#a\na\n  # a\na\n\nb\n# b\na\nb\n",
+            // Comment text equal to a later pattern's text.
+            "#x\n#x\nx\n#x\nx\n",
         ] {
             assert_eq!(
                 kernel_suspicious_patterns(content),
                 legacy_suspicious_patterns(content),
                 "content: {content:?}"
             );
+        }
+    }
+
+    /// Comments, blank lines, ordinary patterns, glob and escaped
+    /// exclusions and negations mixed together: every negation names the
+    /// *first* matching literal directory exclusion, warnings stay in line
+    /// order with the duplicate warning first, and line numbers are 1-based.
+    #[test]
+    fn lint_interspersed_names_first_directory_exclusion() {
+        let content = "\
+# leading comment
+!early.env
+
+*.log
+a*/
+\\!b/
+\\#c/
+!a/x
+!b/x
+src/
+src/gen/
+  # indented comment
+!src/gen/keep.rs
+*.log
+!src/gen/keep.rs
+gen/
+
+!gen/a
+!other
+";
+        let ws = "(git will not descend into excluded directories)";
+        let expected = vec![
+            (
+                13,
+                format!(
+                    "negation '!src/gen/keep.rs' is likely shadowed by directory exclusion 'src' {ws}"
+                ),
+            ),
+            (
+                14,
+                "duplicate pattern '*.log' (first appeared on line 4)".to_string(),
+            ),
+            (
+                15,
+                "duplicate pattern '!src/gen/keep.rs' (first appeared on line 13)".to_string(),
+            ),
+            (
+                15,
+                format!(
+                    "negation '!src/gen/keep.rs' is likely shadowed by directory exclusion 'src' {ws}"
+                ),
+            ),
+            (
+                18,
+                format!("negation '!gen/a' is likely shadowed by directory exclusion 'gen' {ws}"),
+            ),
+        ];
+        assert_eq!(kernel_suspicious_patterns(content), expected);
+        assert_eq!(legacy_suspicious_patterns(content), expected);
+    }
+
+    /// Many repeated negations with no literal directory exclusion, mixed
+    /// with comments, blank lines and ordinary patterns. Only duplicate
+    /// warnings appear; then one late directory exclusion shadows only the
+    /// negations after it.
+    #[test]
+    fn lint_many_negations_without_directory_exclusions() {
+        const CYCLE: [&str; 5] = ["!keep.env", "# comment", "", "*.log", "!keep/x"];
+        let mut content = String::new();
+        for i in 0..30_000 {
+            content.push_str(CYCLE[i % CYCLE.len()]);
+            content.push('\n');
+        }
+        let findings = kernel_suspicious_patterns(&content);
+        assert_eq!(findings, legacy_suspicious_patterns(&content));
+        assert_eq!(findings.len(), 3 * (30_000 / 5 - 1));
+        assert!(
+            findings
+                .iter()
+                .all(|(_, m)| m.starts_with("duplicate pattern"))
+        );
+
+        content.push_str("keep/\n!keep/x\n!keep.env\n");
+        let findings = kernel_suspicious_patterns(&content);
+        assert_eq!(findings, legacy_suspicious_patterns(&content));
+        let shadowed: Vec<_> = findings
+            .iter()
+            .filter(|(_, m)| m.starts_with("negation"))
+            .collect();
+        assert_eq!(
+            shadowed,
+            [&(
+                30_002,
+                "negation '!keep/x' is likely shadowed by directory exclusion 'keep' \
+                 (git will not descend into excluded directories)"
+                    .to_string()
+            )]
+        );
+    }
+
+    /// Duplicate detection on patterns that share a long prefix (issue #69):
+    /// distinct patterns that differ only in their last byte, or only in
+    /// length, are not duplicates; exact copies name the first occurrence,
+    /// after trimming, and comments, Unicode and escaped leading characters
+    /// keep their existing treatment.
+    #[test]
+    fn lint_duplicates_with_long_common_prefixes() {
+        let prefix =
+            "build/generated-artifacts/very-long-shared-component-name/other-component/cache/";
+        let content = [
+            format!("{prefix}file_00000001.tmp"),
+            format!("{prefix}file_00000002.tmp"),
+            format!("{prefix}file_00000001.tm"),
+            format!("{prefix}file_00000001.tmpx"),
+            format!("  {prefix}file_00000001.tmp\t"),
+            format!("# {prefix}file_00000001.tmp"),
+            format!("# {prefix}file_00000001.tmp"),
+            format!("\\#{prefix}é"),
+            format!("\\#{prefix}e"),
+            format!("\\!{prefix}é"),
+            format!("!{prefix}é"),
+            format!("\\#{prefix}é"),
+            format!("{prefix}file_00000002.tmp"),
+        ]
+        .join("\n");
+        let expected = vec![
+            (
+                5,
+                format!("duplicate pattern '{prefix}file_00000001.tmp' (first appeared on line 1)"),
+            ),
+            (
+                12,
+                format!("duplicate pattern '\\#{prefix}é' (first appeared on line 8)"),
+            ),
+            (
+                13,
+                format!("duplicate pattern '{prefix}file_00000002.tmp' (first appeared on line 2)"),
+            ),
+        ];
+        assert_eq!(kernel_suspicious_patterns(&content), expected);
+        assert_eq!(legacy_suspicious_patterns(&content), expected);
+    }
+
+    #[test]
+    fn duplicate_warnings_name_first_occurrence_in_order() {
+        let content = "# a.env\n\na.env\nb.env\na.env\n# b.env\nb.env\na.env\n";
+        let warnings: Vec<(usize, String)> = kernel_suspicious_patterns(content);
+        assert_eq!(
+            warnings,
+            vec![
+                (
+                    5,
+                    "duplicate pattern 'a.env' (first appeared on line 3)".to_string()
+                ),
+                (
+                    7,
+                    "duplicate pattern 'b.env' (first appeared on line 4)".to_string()
+                ),
+                (
+                    8,
+                    "duplicate pattern 'a.env' (first appeared on line 3)".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// Duplicate search compares each line only with the distinct patterns
+    /// before it, so with two distinct patterns the number of comparisons is
+    /// linear in the number of lines (issue #74). For `n` copies of `a.env`
+    /// followed by `n` copies of `b.env` it is exactly `3n - 2`: one per later
+    /// `a.env`, one for the first `b.env`, two per later `b.env`. Comments
+    /// and blank lines are never compared.
+    #[test]
+    fn duplicate_search_work_is_linear_with_few_distinct_patterns() {
+        for n in [1usize, 10, 1_000, 10_000, 50_000] {
+            let mut lines: Vec<&[u8]> = Vec::with_capacity(2 * n + 2);
+            lines.push(b"# a.env");
+            lines.extend(std::iter::repeat_n(b"a.env".as_slice(), n));
+            lines.push(b"");
+            lines.extend(std::iter::repeat_n(b"b.env".as_slice(), n));
+            let (verdicts, probes) = waft_verified::lint::lint_lines_counting_probes(&lines);
+            assert_eq!(probes.duplicate, 3 * n - 2, "n = {n}");
+            assert_eq!(probes.shadow, 0, "n = {n}");
+            assert_eq!(verdicts, waft_verified::lint::lint_lines(&lines));
+            for (i, verdict) in verdicts.iter().enumerate() {
+                let expected = match i {
+                    0 | 1 => None,
+                    i if i <= n => Some(1),
+                    i if i == n + 1 || i == n + 2 => None,
+                    _ => Some(n + 2),
+                };
+                assert_eq!(verdict.duplicate_of, expected, "n = {n}, line {i}");
+                assert_eq!(verdict.shadowed_by, None);
+            }
+        }
+    }
+
+    /// Runs the lint kernel on `content`, split and trimmed as
+    /// `check_suspicious_patterns` does, and returns its verdicts with the
+    /// number of index entries each search compared lines with. The verdicts
+    /// are checked against `lint_lines`, which production calls.
+    fn lint_with_probes(
+        content: &str,
+    ) -> (
+        Vec<waft_verified::lint::LineLint>,
+        waft_verified::lint::LintProbes,
+    ) {
+        let lines: Vec<&[u8]> = content.lines().map(|line| line.trim().as_bytes()).collect();
+        let (verdicts, probes) = waft_verified::lint::lint_lines_counting_probes(&lines);
+        assert_eq!(verdicts, waft_verified::lint::lint_lines(&lines));
+        (verdicts, probes)
+    }
+
+    /// The shadow search compares a negation only with the literal directory
+    /// exclusions before it (issue #70). Negations mixed with comments, blank
+    /// lines and ordinary patterns, none of which is a literal directory
+    /// exclusion, therefore cost it nothing however long the file is. The
+    /// cycle has 7 distinct patterns, so the duplicate search makes
+    /// `0 + 1 + ... + 6 = 21` comparisons in the first cycle and
+    /// `1 + 2 + ... + 7 = 28` in every later one.
+    #[test]
+    fn shadow_search_work_is_zero_without_directory_exclusions() {
+        // Comments, blanks, globs and negated directories: some end in `/`,
+        // none is a literal directory exclusion.
+        const CYCLE: [&str; 10] = [
+            "!keep.env",
+            "# build/",
+            "",
+            "*.log",
+            "!build/keep",
+            "build/*",
+            "  ",
+            "src/*/",
+            "!dist/",
+            "target?/",
+        ];
+        for n in [10_000usize, 30_000, 100_000] {
+            let mut content = String::with_capacity(n * 8);
+            for i in 0..n {
+                content.push_str(CYCLE[i % CYCLE.len()]);
+                content.push('\n');
+            }
+            let negations = content.lines().filter(|l| l.starts_with('!')).count();
+            assert_eq!(negations, 3 * n / CYCLE.len());
+            let (verdicts, probes) = lint_with_probes(&content);
+            assert_eq!(verdicts.len(), n);
+            assert_eq!(probes.shadow, 0, "n = {n}");
+            assert_eq!(probes.duplicate, 21 + 28 * (n / CYCLE.len() - 1), "n = {n}");
+            assert!(verdicts.iter().all(|v| v.shadowed_by.is_none()), "n = {n}");
+        }
+    }
+
+    /// A negation that no directory exclusion prefixes is compared with every
+    /// one before it, so `k` literal directory exclusions followed by `n`
+    /// such negations cost the shadow search exactly `n * k` comparisons.
+    /// The negations nearly match `dir0/`: one lacks its `/`, one continues
+    /// its name, two contain it later.
+    #[test]
+    fn shadow_search_work_is_directories_times_negations() {
+        const NEGATIONS: [&str; 4] = ["!dir0", "!dir0x/keep", "!keep/dir0/x", "!/dir0/x"];
+        for k in [1usize, 2, 7, 40] {
+            for n in [0usize, 1, 5, 1_000, 10_000] {
+                let mut content = String::new();
+                for d in 0..k {
+                    content.push_str(&format!("dir{d}/\n"));
+                }
+                for m in 0..n {
+                    content.push_str(NEGATIONS[m % NEGATIONS.len()]);
+                    content.push('\n');
+                }
+                let (verdicts, probes) = lint_with_probes(&content);
+                assert_eq!(verdicts.len(), k + n);
+                assert_eq!(probes.shadow, n * k, "k = {k}, n = {n}");
+                assert!(
+                    verdicts.iter().all(|v| v.shadowed_by.is_none()),
+                    "k = {k}, n = {n}"
+                );
+            }
+        }
+    }
+
+    /// A shadowed negation stops at the first directory exclusion that
+    /// prefixes it, so it costs that exclusion's 1-based position among the
+    /// directory exclusions before it; an unshadowed one costs all of them.
+    /// The two searches keep separate counts.
+    #[test]
+    fn shadow_search_stops_at_first_shadowing_directory() {
+        let content = "\
+a/
+# b/
+b/
+*.log
+c/
+!c/x
+!a/x
+!b/x
+!d/x
+d/
+!d/x
+!c/x
+";
+        let (verdicts, probes) = lint_with_probes(content);
+        let shadowed: Vec<Option<usize>> = verdicts.iter().map(|v| v.shadowed_by).collect();
+        assert_eq!(
+            shadowed,
+            [
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(4),
+                Some(0),
+                Some(2),
+                None,
+                None,
+                Some(9),
+                Some(4),
+            ]
+        );
+        // `!c/x` 3, `!a/x` 1, `!b/x` 2, `!d/x` 3 (all), `!d/x` 4, `!c/x` 3.
+        assert_eq!(probes.shadow, 16);
+        // The first nine patterns are each compared with every distinct
+        // pattern before them, 0 to 8; the two duplicates find their first
+        // occurrences as the 8th and the 5th distinct pattern.
+        assert_eq!(probes.duplicate, (0..=8).sum::<usize>() + 8 + 5);
+
+        // Scaled: a negation under the `d`-th of `k` directory exclusions
+        // costs `d`, whichever order the negations come in.
+        for k in [1usize, 10, 300] {
+            let dirs: String = (0..k).map(|d| format!("dir{d}/\n")).collect();
+            let forward: String = (0..k).map(|d| format!("!dir{d}/x\n")).collect();
+            let backward: String = (0..k).rev().map(|d| format!("!dir{d}/y\n")).collect();
+            let (verdicts, probes) = lint_with_probes(&format!("{dirs}{forward}{backward}"));
+            assert_eq!(probes.shadow, k * (k + 1), "k = {k}");
+            for (i, verdict) in verdicts.iter().enumerate() {
+                let expected = match i {
+                    i if i < k => None,
+                    i if i < 2 * k => Some(i - k),
+                    i => Some(3 * k - 1 - i),
+                };
+                assert_eq!(verdict.shadowed_by, expected, "k = {k}, line {i}");
+            }
         }
     }
 
@@ -1025,6 +1376,28 @@ mod tests {
             crlf in proptest::bool::ANY,
         ) {
             let content = lines.join(if crlf { "\r\n" } else { "\n" });
+            proptest::prop_assert_eq!(
+                kernel_suspicious_patterns(&content),
+                legacy_suspicious_patterns(&content)
+            );
+        }
+
+        /// The same comparison on lines that share a long prefix, so that
+        /// equal and unequal lines agree on their first 200 or more bytes.
+        #[test]
+        fn lint_matches_legacy_algorithm_with_long_prefixes(
+            lines in proptest::collection::vec(
+                ("[ !#\\\\]{0,1}", "[ab/é]{0,3}"),
+                0..16,
+            ),
+            prefix_len in 200usize..260,
+        ) {
+            let prefix = "d/".repeat(prefix_len / 2);
+            let content = lines
+                .iter()
+                .map(|(lead, tail)| format!("{lead}{prefix}{tail}"))
+                .collect::<Vec<_>>()
+                .join("\n");
             proptest::prop_assert_eq!(
                 kernel_suspicious_patterns(&content),
                 legacy_suspicious_patterns(&content)

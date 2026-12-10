@@ -82,21 +82,41 @@ pub fn compute(
     }
 
     // Every eligible path not covered by a reported directory remains, in
-    // eligible-set order.
-    let covered_keys: Vec<&[u8]> = covered.iter().map(PathKey::key_bytes).collect();
-    let eligible_keys: Vec<&[u8]> = eligible_set.iter().map(PathKey::key_bytes).collect();
-    let uncovered = groups::uncovered(&eligible_keys, &covered_keys);
-    let remaining_files = eligible_set
-        .iter()
-        .zip(uncovered)
-        .filter(|(_, uncovered)| *uncovered)
-        .map(|(path, _)| path.clone())
-        .collect();
+    // eligible-set order. This is a standard-library set difference, a linear
+    // merge of the two sorted sets. It is tested against, not replaced by, the
+    // verified reference `groups::uncovered`: see `debug_check_remaining`.
+    let remaining_files: Vec<RepoRelPath> = eligible_set.difference(&covered).cloned().collect();
+    debug_check_remaining(&eligible_set, &covered, &remaining_files);
 
     Ok(EligibilityGroups {
         full_dirs,
         remaining_files,
     })
+}
+
+/// In debug builds (every test run), check the remaining files against the
+/// verified reference: exactly the eligible paths `groups::uncovered` flags,
+/// in eligible order. Release builds skip it, because the reference costs
+/// O(E log C) comparisons where the set difference costs O(E + C).
+fn debug_check_remaining(
+    eligible: &BTreeSet<RepoRelPath>,
+    covered: &BTreeSet<RepoRelPath>,
+    remaining: &[RepoRelPath],
+) {
+    if cfg!(debug_assertions) {
+        let eligible_keys: Vec<&[u8]> = eligible.iter().map(PathKey::key_bytes).collect();
+        let covered_keys: Vec<&[u8]> = covered.iter().map(PathKey::key_bytes).collect();
+        let expected: Vec<&RepoRelPath> = eligible
+            .iter()
+            .zip(groups::uncovered(&eligible_keys, &covered_keys))
+            .filter(|(_, uncovered)| *uncovered)
+            .map(|(path, _)| path)
+            .collect();
+        assert!(
+            remaining.iter().eq(expected.iter().copied()),
+            "set difference disagrees with the verified reference groups::uncovered"
+        );
+    }
 }
 
 struct WalkContext<'a> {
@@ -492,6 +512,103 @@ mod tests {
                 !groups::dir_copyable(&[RegularFile { eligible: true }, blocker]),
                 "{blocker:?}"
             );
+        }
+    }
+
+    /// A promoted directory and a partially eligible sibling, both under a
+    /// 512-byte prefix of four valid 127-byte names, so the covered and
+    /// eligible lists are long, of similar size and share long prefixes.
+    /// The remaining files must be exactly the set difference, in order.
+    #[test]
+    fn long_prefix_tree_remaining_files_are_the_set_difference() {
+        let tmp = TempDir::new().unwrap();
+        let prefix: Vec<String> = (0..4u8)
+            .map(|d| char::from(b'a' + d).to_string().repeat(127))
+            .collect();
+        let prefix = prefix.join("/");
+        let mut eligible = Vec::new();
+        for i in 0..400 {
+            let path = format!("{prefix}/full/file-{i:05}.env");
+            write(tmp.path(), &path);
+            eligible.push(path);
+        }
+        for i in 0..50 {
+            let path = format!("{prefix}/partial/file-{i:05}.env");
+            write(tmp.path(), &path);
+            if i % 5 != 0 {
+                eligible.push(path);
+            }
+        }
+        write(tmp.path(), "top.env");
+        eligible.push("top.env".to_string());
+
+        let refs: Vec<&str> = eligible.iter().map(String::as_str).collect();
+        let groups = groups(tmp.path(), &refs);
+
+        let dirs: Vec<&str> = groups
+            .full_dirs
+            .iter()
+            .map(|dir| dir.rel_path.as_str())
+            .collect();
+        assert_eq!(dirs, [format!("{prefix}/full")]);
+        assert_eq!(groups.full_dirs[0].files.len(), 400);
+        let eligible_set: BTreeSet<RepoRelPath> = eligible.iter().map(|p| rel(p)).collect();
+        let covered: BTreeSet<RepoRelPath> = groups.full_dirs[0].files.iter().cloned().collect();
+        let difference: Vec<RepoRelPath> = eligible_set.difference(&covered).cloned().collect();
+        assert_eq!(difference.len(), 41);
+        assert_eq!(groups.remaining_files, difference);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+
+        /// Random small trees on disk with a random eligible subset. Each
+        /// `compute` call also runs `debug_check_remaining`, so this compares
+        /// the set difference with the verified reference on every case, and
+        /// checks the partition directly: the remaining files plus the
+        /// promoted files are exactly the eligible ones, with no overlap.
+        #[test]
+        fn remaining_files_partition_eligible_paths_on_random_trees(
+            files in proptest::collection::btree_map(
+                proptest::strategy::Strategy::prop_map(
+                    proptest::collection::vec(proptest::sample::select(vec!["a", "b", "c"]), 1..4),
+                    |parts| parts.join("/"),
+                ),
+                proptest::bool::ANY,
+                1..12,
+            ),
+        ) {
+            use proptest::prelude::*;
+            let tmp = TempDir::new().unwrap();
+            // A path that is also a directory of another path cannot be a
+            // file; drop such paths.
+            let names: Vec<&String> = files.keys().collect();
+            let mut eligible = Vec::new();
+            for (path, is_eligible) in &files {
+                let prefix = format!("{path}/");
+                if names.iter().any(|other| other.starts_with(&prefix)) {
+                    continue;
+                }
+                write(tmp.path(), &format!("tree/{path}"));
+                if *is_eligible {
+                    eligible.push(rel(&format!("tree/{path}")));
+                }
+            }
+
+            let groups = compute(tmp.path(), eligible.clone(), &HashSet::new(), false).unwrap();
+
+            let eligible: BTreeSet<RepoRelPath> = eligible.into_iter().collect();
+            let mut covered = BTreeSet::new();
+            for dir in &groups.full_dirs {
+                for file in &dir.files {
+                    prop_assert!(covered.insert(file.clone()), "{file:?} promoted twice");
+                }
+            }
+            let remaining: BTreeSet<RepoRelPath> = groups.remaining_files.iter().cloned().collect();
+            prop_assert!(remaining.is_disjoint(&covered));
+            prop_assert_eq!(&remaining.union(&covered).cloned().collect::<BTreeSet<_>>(), &eligible);
+            let sorted: Vec<RepoRelPath> = remaining.into_iter().collect();
+            prop_assert_eq!(&groups.remaining_files, &sorted);
         }
     }
 }

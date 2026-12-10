@@ -11,12 +11,12 @@ this file covers proofs.
 
 | | |
 | --- | --- |
-| Verified crate | `waft-verified` (`verified/`): 934 items verified, 0 errors, with Verus's `--no-cheating` check on the crate |
+| Verified crate | `waft-verified` (`verified/`): 940 items verified, 0 errors, with Verus's `--no-cheating` check on the crate |
 | Trusted items in that crate | None: no `assume`, `admit`, `external_body`, `assume_specification`, `uninterp` or `verus::trusted`. The proofs still rely on 17 traits production implements, one unverified `vstd` function and `vstd`'s specifications of the standard library; see [Trust boundary](#trust-boundary). |
-| Kernel size | 4,980 executable lines, with 9,303 specification and 8,987 proof lines (Verus `line_count`) |
+| Kernel size | 5,002 executable lines, with 9,367 specification and 9,134 proof lines (Verus `line_count`) |
 | Production use | Ten areas of `src/` hand their main decisions to the kernels: paths, context and CLI policy, configuration, validation and reports, the Git backend, the rule engine, planning, execution and the index lock, file checks, and publication. What stays in production is listed under [Outside the verified boundary](#outside-the-verified-boundary). |
-| Production code | 6,757 non-test, non-comment, non-blank lines in `src/` on `main` before this work, 7,290 now. The growth is glue: conversions between production and kernel types, the trait implementations, and the drivers that perform the effects the kernels request. |
-| Behavior | Identical to `main` across 2,321 end-to-end CLI invocation pairs; one reachable panic is now an existing error, a later security fix changed exclusion verdicts on both, and an unwinding panic in the exchange-less fallback no longer deletes the displaced original ([details](#behavior-and-cost)) |
+| Production code | 6,757 non-test, non-comment, non-blank lines in `src/` on `main` before this work, 7,394 now. The growth is glue: conversions between production and kernel types, the trait implementations, and the drivers that perform the effects the kernels request. |
+| Behavior | The fixes for the performance regressions (#69 to #74) changed no CLI output in a 2,321-pair end-to-end comparison against the code before them; one reachable panic is now an existing error, and four later fixes change behavior on purpose: a negated extra exclude no longer re-includes a built-in exclusion, a non-Unicode environment variable no longer panics, `gix` treats files under sparse-index directory entries as tracked, and an unwinding panic in the exchange-less overwrite fallback no longer deletes the displaced original ([details](#behavior-and-cost)) |
 | Cost | Release binary +1.7%; nine more crates to compile (`waft-verified`, `vstd` and seven Verus support crates); the Verus check takes about half a minute |
 
 ## What "verified" means here
@@ -83,6 +83,12 @@ relies on:
   operating system, `std`, `ignore` or Git. The sections say where each model
   is used and which are pinned by tests.
 
+One call site relies on none of these kinds. Production computes
+`eligibility_groups::compute`'s remaining files with its own code, and debug
+builds compare the answer with a verified kernel, so that kernel's guarantees
+reach production only as far as the tests do; see
+[Tested against a verified reference](#tested-against-a-verified-reference).
+
 ## Running the proofs
 
 ```sh
@@ -91,8 +97,8 @@ just check-verus          # or: bash scripts/verus-verify.sh
 
 The script:
 
-- downloads the pinned Verus release (0.2026.11.22.1ce6a59) for Linux x86-64 and
-  checks its SHA-256. Elsewhere, set `VERUS_HOME` to an unpacked release of
+- downloads the pinned Verus release (0.2026.11.22.1ce6a59) for Linux x86-64
+  and checks its SHA-256. Elsewhere, set `VERUS_HOME` to an unpacked release of
   the same version; the script then skips the download.
 - installs the Rust toolchain that release needs (1.100.0) if it
   is missing.
@@ -133,16 +139,18 @@ and executable lines, and the [Trust boundary](#trust-boundary) lists them.
 | [Repository-relative paths](#repository-relative-paths) | `src/path.rs` | Lexical `.` and `..` normalization; whether a path is outside, at, or inside the repository root; forbidden characters; Windows verbatim prefixes | 326 / 498 / 187 |
 | [Repository context, CLI policy and walk boundaries](#repository-context-cli-policy-and-walk-boundaries) | `src/context.rs`, `src/cli.rs`, `src/walk.rs` | Main-worktree selection; source and destination resolution and which error is reported; user-config source precedence; worktree path mapping; repository boundaries during walks; `.git` file parsing | 566 / 565 / 371 |
 | [Configuration policy](#configuration-policy) | `src/config.rs` | Setting names and values; layer precedence and profiles; TOML validation and its first error; `WAFT_*` parsing; project-config discovery boundary; user-config location | 1,046 / 1,400 / 578 |
-| [Validation, lint and list/info reports](#validation-lint-and-listinfo-reports) | `src/validate.rs`, `src/subcommands/` | Validation gate and severities; rule-file symlink handling; lint findings; `list` and `info` action labels | 666 / 462 / 440 |
+| [Validation, lint and list/info reports](#validation-lint-and-listinfo-reports) | `src/validate.rs`, `src/subcommands/` | Validation gate and severities; rule-file symlink handling; lint findings; `list` and `info` action labels | 712 / 605 / 458 (+1) |
 | [Git backend](#git-backend) | `src/git.rs` | Tracked-path lookup; parsing of Git output; backend and case-folding policy; index cache step; rule-file existence | 1,310 / 1,493 / 659 |
-| [Rule engine](#rule-engine) | `src/worktreeinclude.rs`, `src/worktreeinclude_engine.rs`, `src/policy_filter.rs`, `src/subcommands/mod.rs` | Rule-file precedence and verdicts; rule-line grammar; exclusion verdicts; which rules apply; empty-selection diagnosis | 925 / 848 / 374 |
+| [Rule engine](#rule-engine) | `src/worktreeinclude.rs`, `src/worktreeinclude_engine.rs`, `src/policy_filter.rs`, `src/subcommands/mod.rs` | Rule-file precedence and verdicts; rule-line grammar; exclusion verdicts; which rules apply; empty-selection diagnosis | 943 / 852 / 378 |
 | [Planner](#planner) | `src/planner.rs`, `src/eligibility_groups.rs`, `src/model.rs` | Per-file plan decisions; destination classification; directory promotion; manifest ordering and deduplication; dry-run accounting and exit status | 929 / 1,006 / 646 |
 | [Executor and Git index lock](#executor-and-git-index-lock) | `src/executor.rs` | Plan loop and counters; output and exit-status policy; index-lock retries; lock cleanup when a signal arrives | 1,368 / 968 / 423 |
 | [File checks: fingerprints, path components, comparison and stability](#file-checks-fingerprints-path-components-comparison-and-stability) | `src/fs.rs` | Content fingerprints; safe path walks; file comparison; stability checks; errno classification; retry and directory-creation steps | 664 / 693 / 311 (+10) |
 | [Publication protocols](#publication-protocols) | `src/fs.rs` (Unix) | No-clobber publication; which names cleanup may remove; exchange and displacement replacement with undo; permission repair; step order | 1,503 / 1,054 / 991 (+42) |
-| **Total** | | | **9,303 / 8,987 / 4,980 (+52)** |
+| **Total** | | | **9,367 / 9,134 / 5,002 (+53)** |
 
-A "(+n)" counts lines that hold both proof and executable code.
+A "(+n)" counts lines that hold both proof and executable code. The Planner
+row includes `groups::uncovered`, which production runs only as a
+[verified reference](#tested-against-a-verified-reference) in debug builds.
 
 The sections below cover each area in the same layout:
 
@@ -371,9 +379,12 @@ repository, and which target a `.git` file names.
   kernel with the former std-based parse.*
 
 **Assumed, not proved**
-- `PathIdentities` gives equal keys exactly to `Path`-equal paths
-  (unit-tested). Records are `list_worktrees` output in order; each toplevel
-  is `show_toplevel`'s answer for the argument its variant names; both
+- `PathIdentities` gives equal keys exactly to `Path`-equal paths: it interns
+  through a `HashMap<PathBuf, usize>`, assigning keys in insertion order, so it
+  relies on std's `Hash` for `Path` agreeing with its component-wise `Eq`
+  (unit-tested, including equivalent spellings and agreement with the former
+  linear-search interning). Records are `list_worktrees` output in order; each
+  toplevel is `show_toplevel`'s answer for the argument its variant names; both
   backends flag only the first record as main (proved for the CLI parser by
   `git_parse::parse_worktree_list`, by construction in the gix backend).
   `Cli::command_kind`'s subcommand match and the `CommandKind` conversions in
@@ -396,10 +407,10 @@ repository, and which target a `.git` file names.
 - Working directory, `-C`, the probe path and the Git query order, which puts
   Git and `select_main` errors before root errors: I/O glue; the query plan
   could become a kernel behind an oracle.
-- `PathIdentities` (could move into a kernel behind a path-equality oracle),
-  mapping verdicts to `Error`, clap, `effective_directory`,
-  `canonicalize_parent`, and the `strip_prefix` re-run and join: glue over
-  std.
+- `PathIdentities` (hash-map interning; could move into a kernel behind a
+  path-equality oracle), mapping verdicts to `Error`, clap,
+  `effective_directory`, `canonicalize_parent`, and the `strip_prefix` re-run
+  and join: glue over std.
 - Loading the chosen config file (a `--config` or variable path is resolved
   against the `-C` directory), and calling `user_config_path` only for
   `DefaultLocation`: glue; no theorem links `cli_policy` to
@@ -421,7 +432,8 @@ with `gitfile` 236/238/127; `component_prefix` counts under paths.
 ### Configuration policy
 
 **Production code:** `src/config.rs`. **Kernels:**
-`waft_verified::policy::{vocab, merge, raw, env_layer, user_source, discovery}`.
+`waft_verified::policy::{vocab, merge, raw, env_layer, user_source,
+discovery}`.
 
 The kernels decide the knobs' spellings and presets, the layer order and
 merge, config-file acceptance, the `WAFT_*` variables and their values, the
@@ -532,14 +544,14 @@ the one `From` conversion in `src/config.rs`.
 
 **Still unverified here**
 - The loop over `std::env::vars_os()` (skipping names outside the `WAFT_`
-  prefix, decoding the rest, last occurrence wins, first error returns,
-  field assignment): a kernel consuming entries one at a time could take it
-  with more work; collecting them first would change the order of reads and
-  errors, so it stays glue. The prefix filter cannot skip a policy variable:
-  `theorem_env_key_table` proves each name starts with `WAFT_`, and a unit
-  test passes every name through the filter. Decoding is `OsStr` glue: a
-  `WAFT_*` name or value that is not valid Unicode is a configuration error,
-  and other variables are never decoded. The legacy `discover_project_configs`, called
+  prefix, decoding the rest, last occurrence wins, first error returns, field
+  assignment): a kernel consuming entries one at a time could take it with more
+  work; collecting them first would change the order of reads and errors, so it
+  stays glue. The prefix filter cannot skip a policy variable:
+  `theorem_env_key_table` proves each name starts with `WAFT_`, and a unit test
+  passes every name through the filter. Decoding is `OsStr` glue: a `WAFT_*`
+  name or value that is not valid Unicode is a configuration error, and other
+  variables are never decoded. The legacy `discover_project_configs`, called
   only by tests, could use the discovery oracle pattern.
 - TOML deserialization and clap's flag parsing: outside Verus's reach here.
 - File loading, discovery's path work (`strip_prefix`, the root always
@@ -618,6 +630,33 @@ specification; the `source_kind` label only against a hand-written model.
   (`theorem_bytes_agree_with_chars`). *Lemmas about the specification.* The
   kernel mirrors the existing heuristic: every test is made on the line
   production trimmed at both ends, and the shadow test is a byte-prefix test.
+- The duplicate search compares each line only with an index of distinct
+  patterns, as the pre-kernel `seen_patterns` did: the loop invariant
+  `spec_first_occurrences` says every entry is the first occurrence of a line
+  that is not blank or a comment, and every such earlier line has an entry
+  with the same text. The shadow search compares each negation only with an
+  index of literal directory exclusions, as the pre-kernel `dir_exclusions`
+  did: the loop invariant `spec_dir_index` says the index lists exactly the
+  earlier literal directory exclusions, in increasing order. These
+  invariants are what prove the least-earlier-line verdicts above. Each
+  search also returns exactly how many index entries it compared one line
+  with: every entry when it finds no earlier line, and otherwise the entries
+  up to and including the first one that is the line it reports (for the
+  shadow search, that line's 1-based position in its index). *Postconditions
+  of the private `first_occurrence_of` and `first_shadowing_dir`; loop
+  invariants and lemmas in `lint_lines_counting_probes`, which `lint_lines`
+  wraps.* The two totals `lint_lines_counting_probes` returns (`LintProbes`)
+  add up those counts and are not in its postcondition. Unit tests check
+  them exactly: `3n - 2` duplicate comparisons for `n` copies of one pattern
+  followed by `n` of another; no shadow comparisons in files of 10,000 to
+  100,000 lines that mix negations with comments, blanks and other patterns
+  but have no literal directory exclusion (issue #70); `n * k` shadow
+  comparisons for `k` literal directory exclusions followed by `n`
+  negations that none of them prefixes; and, for a shadowed negation, the
+  position of the exclusion it names. The counts describe the index entries a
+  search reports comparing; they cannot rule out a future change that also
+  scans lines outside the index, which only timing or the scaling benchmarks
+  would show.
 - For every `planner::entry::EntryWorld` and both flags, the table
   `spec_plan_outcome` is `planner::entry::plan_entry_spec`'s outcome up to
   the kind of copy or failure (`theorem_model_is_planner`). For a regular
@@ -654,8 +693,10 @@ specification; the `source_kind` label only against a hand-written model.
   walks visit is not proved, and `.git/info/exclude` and the global excludes
   file are opened by path, through symlinks, under every policy.
 - Lint input is `line.trim()` for each of `content.lines()`; std's `lines`
-  and `trim` and vstd's model of `&str` bytes are trusted. A property test
-  compares the warnings with a copy of the pre-kernel code.
+  and `trim` and vstd's model of `&str` bytes are trusted. The duplicate test
+  compares lines with std's slice `==`, so vstd's specification of slice
+  equality is trusted too. A property test compares the warnings with a copy
+  of the pre-kernel code.
 - Nothing changes between the observations a prediction combines, which
   `list -v` and `info` make in the same order as before; both classify with
   the planner's own `planner::classify_destination` and pass
@@ -677,9 +718,9 @@ specification; the `source_kind` label only against a hand-written model.
 - Output text, including `SkipReason::describe` for `copy --dry-run`, which
   runs parallel to the remedy flag without using it: formatting glue.
 
-**Size:** 666 spec / 462 proof / 440 exec lines, 0 trusted. By file:
-`validation.rs` 153/142/142, `lint.rs` 168/250/122, `report_view.rs`
-345/70/176. Proofs also use planner,
+**Size:** 712 spec / 605 proof / 458 exec lines, plus 1 counted as both proof
+and exec, and 0 trusted. By file: `validation.rs` 153/142/142, `lint.rs`
+214/393/140, `report_view.rs` 345/70/176. Proofs also use planner,
 `selection`, `git_policy` and `policy::vocab` items counted with their areas.
 
 ### Git backend
@@ -892,9 +933,12 @@ the extras follows Git (see the changelog).
   in `evaluate_root_only_path` (`claude-2026-04`), both answered by
   `ContextMatchers`; reached from the Git backend's per-path candidate
   discovery (which asks about files only), `info` and `list -v`.
-- `lines::rule_line_pattern_len` in `build_file_match_context`,
-  `lines::last_line_with_text` in `glob_line_info`, `lines::wt_negation_target`
-  in `collect_wt_literal_negations`.
+- `lines::rule_line_skipped_undecoded`, then (for a line it does not skip)
+  `lines::rule_line_pattern_len`, in `rule_line_pattern_text`, which
+  `build_file_match_context` calls for each line, so comment and empty
+  lines are dropped before their characters are decoded;
+  `lines::last_line_with_text` in `glob_line_info`;
+  `lines::wt_negation_target` in `collect_wt_literal_negations`.
 - `selection::rule_file_consulted`, through the private wrapper
   `rule_file_consulted`, in `applicable_contexts` and
   `root_rule_file_is_consulted` (which `evaluate_root_only_path` and the
@@ -963,7 +1007,16 @@ the extras follows Git (see the changelog).
   tests production, not the model.*
 - `rule_line_pattern_len` is `None` exactly when the line starts with `#` or
   is empty once trailing `char::is_whitespace` characters are removed, else
-  the trimmed length. `last_line_with_text` returns the greatest index whose
+  the trimmed length. `rule_line_skipped_undecoded` holds exactly when the
+  line's bytes are empty or start with the byte `#`. *Postconditions.* On
+  the UTF-8 encoding of a line (vstd's `encode_utf8`), that pre-check holds
+  exactly when the line has no characters or `#` in its first column, so
+  every line it skips is one `rule_line_pattern_len` skips and the two-stage
+  decision equals `rule_line_pattern_len`'s specification, recorded length
+  included; an indented `#` and an escaped `\#` reach the character kernel
+  (`theorem_byte_precheck_agrees_with_chars`, which reuses
+  `lint::theorem_bytes_agree_with_chars`). *Lemma about the
+  specification.* `last_line_with_text` returns the greatest index whose
   text equals the glob's original text, `None` only if none does.
   `wt_negation_target` trims whitespace at both ends and returns a range
   exactly when the text starts with `!` and has no `*`, `?`, `[` or `]` after
@@ -1034,14 +1087,16 @@ the extras follows Git (see the changelog).
 - `RuleFilePath`, `DiagnosisProbes` and `walk::entry_kind` report the
   filesystem facts they name, stably for one decision (the later read is not
   covered); the Git backend's existence walk and candidate lists are right.
-- `str::lines` splits the file, vstd's specification of
-  `char::is_whitespace` matches std's, and the `chars()` conversions and
-  range-to-`String` rebuilds are faithful; sample tests compare both grammars
-  with the replaced code. Provenance assumes `ignore` reports its
-  highest-index matching glob and keeps the recorded text as
-  `Glob::original`; when no recorded text equals it (a line ending in an
-  escaped space, per the hand-written `ignore_original_text` model),
-  `glob_line_info` reports line 0, preserved as-is.
+- `str::lines` splits the file, vstd's specification of `char::is_whitespace`
+  matches std's, `as_bytes()` is the UTF-8 encoding of the line's characters
+  (vstd's model of `&str` bytes), and the `chars()` conversions and
+  range-to-`String` rebuilds are faithful; sample tests compare both grammars,
+  and the two-stage production path, with the replaced code, and a test counts
+  the lines decoded. Provenance assumes `ignore` reports its highest-index
+  matching glob and keeps the recorded text as `Glob::original`; when no
+  recorded text equals it (a line ending in an escaped space, per the
+  hand-written `ignore_original_text` model), `glob_line_info` reports line 0,
+  preserved as-is.
 - `path_match_kind` and `policy_filter::verdict` map `ignore::Match` to
   `MatchKind` faithfully; the `policy::vocab` `From` conversions in
   `src/config.rs` are faithful; `effective_case_insensitive` passes
@@ -1071,11 +1126,11 @@ the extras follows Git (see the changelog).
   `note_empty_selection`), `engine_for` dispatch and the
   `TOOLING_V1_PATTERNS` list: formatting, dispatch and data.
 
-**Size:** 925 spec / 848 proof / 374 exec lines, 0 trusted. `line_count`
+**Size:** 943 spec / 852 proof / 378 exec lines, 0 trusted. `line_count`
 does not mark the oracle contracts trusted: it counts their spec functions as
 spec and their method signatures and contract clauses mostly as exec. By
 file: `rules/precedence.rs` 316/354/133, `rules/reference.rs` 209/261/0,
-`rules/lines.rs` 126/115/65, `exclusion.rs` 77/66/36, `selection.rs`
+`rules/lines.rs` 144/119/69, `exclusion.rs` 77/66/36, `selection.rs`
 197/52/140; `rules.rs` holds only documentation and module declarations.
 
 ### Planner
@@ -1101,7 +1156,12 @@ kernel's own failure decision.
 - `groups::sort_unique` in `plan_with_overwrite_support` and in
   `EligibilityGroups::from_files`, which only tests and benchmarks call.
   `groups::dir_copyable` in `WalkContext::walk_dir`.
-  `groups::{outermost, uncovered}` in `eligibility_groups::compute`.
+  `groups::outermost` in `eligibility_groups::compute`.
+- `groups::uncovered` is the [verified
+  reference](#tested-against-a-verified-reference) for `compute`'s remaining
+  files. Production computes them with `BTreeSet::difference`;
+  `debug_check_remaining` compares that with the reference in every debug
+  build, so on every test run.
 - `tally::{tally, shows_entry, dry_run_summary}` in `render_dry_run`.
   `tally::planning_failures` in `planner::planning_failures`, which decides
   the dry run's exit status.
@@ -1156,7 +1216,10 @@ kernel's own failure decision.
   (`theorem_outermost_antichain`, `theorem_outermost_disjoint`,
   `theorem_outermost_covers`). If every covered path is eligible, the
   eligible paths are exactly the covered ones plus the flagged ones, with no
-  overlap (`theorem_partition`). *Lemmas over those postconditions.*
+  overlap (`theorem_partition`). *Lemmas over those postconditions.* These
+  facts about `uncovered` describe production's remaining files only through
+  the differential tests described under
+  [Tested against a verified reference](#tested-against-a-verified-reference).
 - `tally` counts each entry exactly once, under its kind. `planning_failures`
   is `None` iff nothing failed, and otherwise `(failures, failures + copies of
   all three kinds)`. `shows_entry` shows every entry without `--quiet` and
@@ -1206,6 +1269,12 @@ kernel's own failure decision.
   final `sort_by`. This could move into a kernel. Until it does, the claim
   that promotion neither adds nor drops a planned file depends on this glue
   and on `compute`'s.
+- `compute`'s remaining-file subtraction, `BTreeSet::difference`: tested
+  against `groups::uncovered`, not proved. The `uncovered` reference looks up
+  each path separately, O(E log C) comparisons; the set difference is a
+  linear merge. Called directly, the reference made the subtraction about
+  50 times slower than the set difference for 100,000 paths sharing a
+  512-byte prefix (#73).
 - The source walk, its recursion, and `compute`'s zipping of the kernel flags:
   I/O and collection glue. The `groups` docs argue that a directory's
   copyability reflects its whole subtree, but nothing proves it; a proof
@@ -1240,7 +1309,8 @@ of that protocol, not about the drivers.
   `execute`, with `PlanRunner` as the `EntryRunner`. The CLI reaches only its
   real-run route with a destination root: `copy --dry-run` returns before
   `execute` (the dry-run route is what the [Planner](#planner) section's
-  `tally` theorems compare against), and planning without a root yields no entries.
+  `tally` theorems compare against), and planning without a root yields no
+  entries.
 - Exit status: `execute::failure_summary`, in `report_has_failures`. Printed
   rows and summary clauses: `execute::{prints_row, summary_plan}`, in
   `render_report`.
@@ -1342,14 +1412,14 @@ of that protocol, not about the drivers.
   file's descriptor and treats `AlreadyExists`, and only it, as contention.
   `FileSystem::copy_file` calls `before_publish` at most once, before
   publishing.
-- `kernel_entry`, `kernel_expectation`, `kernel_publish_kind` and
-  `row_counter` map each variant to its namesake (exhaustive matches; the last
-  three pinned by `kernel_conversions_are_one_to_one`, `kernel_entry`
-  exercised by `execute_counts_each_entry_once_and_reports_all_but_up_to_date`).
+- `kernel_entry`, `kernel_expectation`, `kernel_publish_kind` and `row_counter`
+  map each variant to its namesake (exhaustive matches; the last three pinned
+  by `kernel_conversions_are_one_to_one`, `kernel_entry` exercised by
+  `execute_counts_each_entry_once_and_reports_all_but_up_to_date`).
   `failure_summary`'s requirement holds for every report `execute` builds (a
-  `run_plan` postcondition, not checked at run time); a hand-built
-  `CopyReport` passed to the public `report_has_failures` gets plain `usize`
-  addition, as before.
+  `run_plan` postcondition, not checked at run time); a hand-built `CopyReport`
+  passed to the public `report_has_failures` gets plain `usize` addition, as
+  before.
 - The model's hypotheses: waft is single-threaded; `SeqCst` gives one order;
   the handler runs to completion while the main thread waits (its `sa_mask`
   blocks both signals), so its two loads agree and the model omits
@@ -1714,6 +1784,35 @@ proof and exec, and 0 trusted. By file: `replace` 515/415/470, `repair`
 280/124/213, `trace` 188/133/50, `model` 158/208/3, `noreplace` 152/111/90,
 `removal` 141/32/115, `ordering` 69/31/50; `publish.rs` is documentation.
 
+## Tested against a verified reference
+
+Some kernels are proved but not called on production's fast path. Production
+computes the same answer with simpler or faster code, usually a single
+standard-library call, and tests check that it agrees with the verified
+kernel. This is used where calling the kernel directly costs far more than
+the code it replaced (an asymptotic regression or a large constant factor),
+and making the kernel fast would mean proving performance-only algorithms.
+For these call sites the guarantee is weaker: the kernel's specification is
+proved, and production agrees with it on everything tested, not on every
+input.
+
+Each such call site must have:
+
+- a verified reference kernel whose postcondition fixes the answer, as for
+  any other kernel;
+- production code that is a direct standard-library operation, or short and
+  obviously equivalent;
+- a debug-build check (`cfg!(debug_assertions)`) comparing production's answer
+  with the reference on every call, so the whole test suite cross-checks it;
+- differential tests on the edge cases the reference's specification names,
+  plus property tests over generated inputs;
+- an entry in its area section's "Verified decisions" and "Still unverified"
+  lists, and a row in the table below.
+
+| Reference kernel | Production code | Tests | Why not called directly |
+| --- | --- | --- | --- |
+| `groups::uncovered` | `BTreeSet::difference` in `eligibility_groups::compute` | `debug_check_remaining`; `tests/grouping_kernel.rs` (edge cases and proptests against set difference); `eligibility_groups` tests over long-prefix and random real trees | Per-path lookup is O(E log C) with a byte-loop comparator, against a linear `memcmp` merge (#73) |
+
 ## Trust boundary
 
 `--no-cheating` and the zero "Trusted" count show that `waft-verified` has no
@@ -1730,15 +1829,15 @@ unproved step of its own. The guarantees above still rest on the following.
   - `String` (`new`, `push`, `as_str`, `clone`), string literals, `Chars` and
     the character view of `&str`, and UTF-8 encoding;
   - `char::is_whitespace` and `char::to_ascii_lowercase`;
-  - integer `wrapping_mul`, `checked_mul` and `checked_add`;
+  - integer `wrapping_mul`, `checked_mul`, `checked_add` and `saturating_add`;
   - `Option::unwrap_or`;
   - `sort_by` (used by `groups`).
 
   One `vstd` function with an unverified body, `vstd::slice::slice_to_vec`,
   runs in production (used by `components`).
 - `cargo verus verify` compiles the same crates.io `vstd` that the production
-  build uses (`=0.0.0-2026-11-22-0344`), so proofs and production share one `vstd`.
-  That version is the one the pinned Verus release expects.
+  build uses (`=0.0.0-2026-11-22-0344`), so proofs and production share one
+  `vstd`. That version is the one the pinned Verus release expects.
 
 **Oracles production implements.** Kernels reach effects through traits that
 production implements, and Verus trusts each implementation's postconditions.
@@ -1775,6 +1874,14 @@ the protocol requires, and keep it from building kernel states directly. They
 do not show that an answer came from the named system call. Unverified code
 could still produce any state, including `Ready` or a `Removed` outcome, from
 made-up answers. Production is trusted to feed real answers.
+
+**Reference-tested call sites.** Where production computes an answer itself
+and only checks it against a kernel
+([Tested against a verified reference](#tested-against-a-verified-reference)),
+no postcondition covers production's answer: agreement rests on the
+debug-build check and the tests that drive it, and release builds skip the
+check. One call site is in this tier: `BTreeSet::difference` in
+`eligibility_groups::compute`, checked against `groups::uncovered`.
 
 **Models.** The following are proved about hand-written models:
 - the signal-safety properties of the index lock;
@@ -1837,6 +1944,11 @@ inventory for this record found three kinds:
   - error-to-default mappings for Git configuration reads;
   - message and table rendering.
 
+One more call site falls between the kernels and these kinds: `compute`'s
+remaining-file subtraction runs `BTreeSet::difference`, which debug builds and
+the test suite check against the verified `groups::uncovered` (see
+[Tested against a verified reference](#tested-against-a-verified-reference)).
+
 Verus limitations that shaped the boundary, on this release:
 
 - No specifications for many `str` methods (`starts_with`, `split`, `trim`,
@@ -1851,20 +1963,20 @@ rules out wrapping those APIs in trusted specifications.
 ## How the proofs were checked
 
 A proof is only as good as its specification. Every area therefore went through
-an adversarial review after it was written, a fix pass, and an independent audit
-of the fixes. The merged tree was then checked as a whole at commit `2d47a55`.
-Two later changes, one shared symlink-policy model and one shared
+an adversarial review after it was written, a fix pass, and an independent
+audit of the fixes. The merged tree was then checked as a whole at commit
+`2d47a55`. Two later changes, one shared symlink-policy model and one shared
 path-component model, were reviewed, mutation-tested and audited on their own.
-A third, the exclusion fix that replaced the exclusion kernel's
-specification, was mutation-tested (9 mutants, all rejected by Verus) and
-vacuity-probed (4 probes, all failing as required) by its author; it has not
-had an independent audit. A fourth, creating the displaced guard disarmed, was
-checked the same way by its author, with one mutant (the guard created armed,
-which Verus rejects) and one vacuity probe in `after_rename_aside` (which fails
-as required); it has not had an independent audit either. On the final tree
-the Verus gate and the test suite pass. The end-to-end comparison ran before
-the exclusion fix and the displaced-guard change (see
-[Behavior and cost](#behavior-and-cost)).
+A third, the exclusion fix that replaced the exclusion kernel's specification,
+was mutation-tested (9 mutants, all rejected by Verus) and vacuity-probed (4
+probes, all failing as required) by its author; it has not had an independent
+audit. A fourth, creating the displaced guard disarmed, was checked the same
+way by its author, with one mutant (the guard created armed, which Verus
+rejects) and one vacuity probe in `after_rename_aside` (which fails as
+required); it has not had an independent audit either. On the final tree the
+Verus gate and the test suite pass. The end-to-end comparison ran before the
+exclusion fix and the displaced-guard change (see [Behavior and
+cost](#behavior-and-cost)).
 
 - **Claims audit.** Reviewers checked each claimed theorem against its Verus
   text: the quantifiers, the conditions, and whether it is a postcondition of
@@ -1933,31 +2045,34 @@ Known limits of the specifications themselves:
 
 **Behavior.** The kernels were written to mirror the decision code they
 replace, including quirks the area sections name. That they match it rests on
-review and testing, not proof. There are two intended changes:
+review and testing, not proof. The one intended change: a reachable
+`unreachable!` panic in `RepoRelPath::normalize` now returns the existing
+"outside the repository root" error. One trigger is normalizing `../x` against
+the root `/`.
 
-- A reachable `unreachable!` panic in `RepoRelPath::normalize` now returns the
-  existing "outside the repository root" error. One trigger is normalizing
-  `../x` against the root `/`.
-- In the exchange-less displacement fallback, the guard over the displaced
+Four later fixes change behavior on purpose (see the changelog):
+
+- A security fix changed the exclusion filter and its kernel: the built-in
+  exclusion set and the extra excludes are separate matchers, so a negated
+  extra no longer re-includes a path the built-in set excludes, and negation
+  among the extras follows Git (rule-engine section).
+- An environment variable outside `WAFT_*` whose name or value is not valid
+  Unicode no longer panics, and such a `WAFT_*` variable is a configuration
+  error naming the variable (configuration section).
+- The `gix` backend treats files under a sparse index's directory entries as
+  tracked (Git backend section).
+- In the exchange-less overwrite fallback, the guard over the displaced
   destination used to be armed from the moment the destination was moved
   aside. An unwinding panic before the verdict would have let its `Drop`
   unlink the original from the displaced name, even before the replacement
   was published, while the destination name was vacant and the displaced name
   held the only copy. No panic site is known in that window, so this was
-  latent. The guard now starts disarmed (see
-  [Publication protocols](#publication-protocols)), and such a panic leaves
-  the original under its `.waft-copy-*.displaced` name. The unit tests
-  `realfs_overwrite_keeps_the_displaced_original_when_displacement_unwinds`
+  latent. The guard now starts disarmed (publication section), and such a
+  panic leaves the original under its `.waft-copy-*.displaced` name. The unit
+  tests `realfs_overwrite_keeps_the_displaced_original_when_displacement_unwinds`
   and `realfs_overwrite_keeps_the_displaced_original_when_publication_unwinds`
   inject a panic after the move aside and inside the publication; both fail
   on the earlier code. Runs that do not panic behave as before.
-
-A later security fix changed the exclusion filter on `main` and here alike,
-together with its kernel: the built-in exclusion set and the extra excludes
-are separate matchers, so a negated extra no longer re-includes a path the
-built-in set excludes, and negation among the extras follows Git (see the
-rule-engine section and the changelog). The comparison below ran before that
-fix and was not repeated.
 
 Evidence that nothing else changed:
 
@@ -1968,9 +2083,11 @@ Evidence that nothing else changed:
   comparisons with up to several hundred thousand cases, for example 505,440
   context-resolution combinations and 200,000 path-normalization inputs.
 - **End-to-end comparison.** Release builds of `main` and of this branch ran
-  side by side at `c25c8b9`, the last code change: 153
-  scenarios, most of them once with each Git backend (267 scenario runs), for
-  2,321 invocation pairs.
+  side by side at `c25c8b9`, before the fixes above: 153 scenarios, most of
+  them once with each Git backend (267 scenario runs), for 2,321 invocation
+  pairs. The same harness then compared the branch just before the merged
+  fixes for the performance regressions #69 to #74 (`f794e3c`) with the
+  branch after them (`198aa77`): all 2,321 pairs matched.
   - The scenarios cover every subcommand and the main flags, rule-file
     variants, file states, configuration files, environment variables, odd
     paths and repository layouts.
@@ -1999,11 +2116,11 @@ misleading diagnostics, and a few could lose data or crash. Apart from the
 panic noted under [Behavior and cost](#behavior-and-cost), this work did not
 fix them, so behavior stayed unchanged. One has since been fixed separately:
 negated extra excludes re-included paths the built-in exclusion set guards,
-which an earlier version of the exclusion kernel pinned as current behavior. They were reported to the maintainer
-privately, following [SECURITY.md](SECURITY.md). Separately, the
-displaced-original window described under
-[Behavior and cost](#behavior-and-cost), which the publication kernel had
-documented as outside its model, was closed afterwards.
+which an earlier version of the exclusion kernel pinned as current behavior.
+They were reported to the maintainer privately, following
+[SECURITY.md](SECURITY.md). Separately, the displaced-original window
+described under [Behavior and cost](#behavior-and-cost), which the publication
+kernel had documented as outside its model, was closed afterwards.
 
 ## Maintaining the proofs
 
@@ -2024,4 +2141,10 @@ documented as outside its model, was closed afterwards.
   `waft_verified`, implements one of its traits, or converts values to or from
   its types, keep the [Trust boundary](#trust-boundary) and the area section
   accurate.
+- **Performance.** When calling a kernel directly would regress performance
+  badly, and making the kernel fast would mean proving performance-only
+  algorithms, keep the kernel as a verified reference and follow
+  [Tested against a verified reference](#tested-against-a-verified-reference)
+  instead. Prefer making the kernel fast when that is cheap, for example by
+  using an operation `vstd` already specifies, such as slice equality.
 - Run `just check-verus` before pushing; CI runs it too.

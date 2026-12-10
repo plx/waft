@@ -49,10 +49,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Path normalization, context resolution, configuration policy, validation,
   the Git backend, the rule engine, planning, execution and the index lock,
   file checks, and the Unix publication protocols now make their main
-  decisions through machine-checked code. CI verifies the crate with a pinned
-  Verus release (`just check-verus`). [VERIFICATION.md](VERIFICATION.md)
-  records what is proved, what is assumed, and what remains unverified, and
-  release archives include it.
+  decisions through machine-checked code. Where calling a kernel directly
+  would be much slower than the code it replaced, production keeps the
+  standard-library operation and debug builds check it against the verified
+  kernel; today this applies only to the remaining-file subtraction in
+  eligibility grouping. CI verifies the crate with a pinned Verus release
+  (`just check-verus`). [VERIFICATION.md](VERIFICATION.md) records what is
+  proved, what is only tested against a verified reference, what is assumed,
+  and what remains unverified, and release archives include it.
 
 ### Fixed
 

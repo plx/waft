@@ -9,6 +9,7 @@ use std::time::Duration;
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use tempfile::TempDir;
 use waft::config::{CopyStrategy, SymlinkPolicy, WorktreeincludeSemantics};
+use waft::context::{CommandKind, resolve_context};
 use waft::eligibility_groups::EligibilityGroups;
 use waft::error::Result as WaftResult;
 use waft::fs::{CopyFileRequest, FileSystem};
@@ -18,9 +19,20 @@ use waft::path::RepoRelPath;
 
 const SMALL_SIZES: &[usize] = &[128, 512, 2_048];
 const RULE_SIZES: &[usize] = &[16, 64, 256, 1_024];
+const COMMENT_SIZES: &[usize] = &[0, 64, 1_024];
 const DEPTH_SIZES: &[usize] = &[4, 16, 64, 128];
 const VALIDATION_SIZES: &[usize] = &[64, 256, 1_024];
+const NEGATION_SIZES: &[usize] = &[10_000, 30_000, 100_000];
+const REPEATED_PATTERN_SIZES: &[usize] = &[1_024, 4_096, 16_384];
 const PLANNER_SIZES: &[usize] = &[128, 512, 2_048, 8_192];
+const WORKTREE_SIZES: &[usize] = &[100, 1_000, 5_000, 10_000];
+const LONG_PREFIX_TREE_SIZES: &[usize] = &[1_024, 4_096, 16_384];
+const LINT_PREFIX_LENGTHS: &[usize] = &[16, 256, 4_096];
+const LINT_PREFIX_PATTERNS: usize = 256;
+
+/// The directory prefix shared by every long-prefix lint pattern (issue #69).
+const LONG_SHARED_PREFIX: &str =
+    "build/generated-artifacts/very-long-shared-component-name/other-component/cache/content/";
 
 fn criterion_config() -> Criterion {
     Criterion::default()
@@ -71,6 +83,25 @@ impl RuleCountFixture {
         }
         content.push_str("target.env\n");
         write_file(&root.join(".worktreeinclude"), &content);
+        Self { _tmp: tmp, root }
+    }
+}
+
+/// One active rule after `comments` long first-column comment lines.
+struct CommentFixture {
+    _tmp: TempDir,
+    root: PathBuf,
+}
+
+impl CommentFixture {
+    fn new(comments: usize) -> Self {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let comment = format!("# {}\n", "Repository selection notes. ".repeat(5));
+        write_file(
+            &root.join(".worktreeinclude"),
+            &format!("{}*.env\n", comment.repeat(comments)),
+        );
         Self { _tmp: tmp, root }
     }
 }
@@ -155,6 +186,14 @@ impl ValidationFixture {
         Self::with_worktreeinclude(content)
     }
 
+    /// `lines / 2` copies of one pattern followed by `lines / 2` copies of
+    /// another: two distinct patterns however many lines (issue #74).
+    fn two_repeated_patterns(lines: usize) -> Self {
+        let mut content = "a.env\n".repeat(lines / 2);
+        content.push_str(&"b.env\n".repeat(lines / 2));
+        Self::with_worktreeinclude(content)
+    }
+
     fn shadowed_negations(patterns: usize) -> Self {
         let mut content = String::new();
         for i in 0..patterns {
@@ -162,6 +201,30 @@ impl ValidationFixture {
         }
         for i in 0..patterns {
             content.push_str(&format!("!dir_{i:05}/keep.env\n"));
+        }
+        Self::with_worktreeinclude(content)
+    }
+
+    /// Repeated negations interspersed with comments, blank lines and
+    /// ordinary patterns, and no literal directory exclusion at all. Every
+    /// line repeats one of the first few, so duplicate detection stops early
+    /// and the shadow check is the only scan that could grow with the file.
+    fn negations_without_dir_exclusions(lines: usize) -> Self {
+        const CYCLE: [&str; 5] = ["!keep.env", "# comment", "", "*.log", "!other/keep.env"];
+        let mut content = String::new();
+        for i in 0..lines {
+            content.push_str(CYCLE[i % CYCLE.len()]);
+            content.push('\n');
+        }
+        Self::with_worktreeinclude(content)
+    }
+
+    /// Distinct patterns that share a long directory prefix, so every
+    /// duplicate-check comparison runs through the whole prefix.
+    fn long_common_prefix(patterns: usize) -> Self {
+        let mut content = String::new();
+        for i in 0..patterns {
+            content.push_str(&format!("{LONG_SHARED_PREFIX}file_{i:08}.tmp\n"));
         }
         Self::with_worktreeinclude(content)
     }
@@ -202,7 +265,9 @@ impl GitBackend for NoConfigGit {
     }
 
     fn gitlinks(&self, _source_root: &Path) -> WaftResult<HashSet<String>> {
-        unreachable!("validation benchmark only reads config")
+        // The validation walk asks which paths are submodules; the fixture
+        // has none.
+        Ok(HashSet::new())
     }
 
     fn check_ignore(
@@ -490,6 +555,33 @@ fn bench_worktreeinclude_rule_count(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_worktreeinclude_comment_count(c: &mut Criterion) {
+    let fixtures: Vec<_> = COMMENT_SIZES
+        .iter()
+        .copied()
+        .map(|size| (size, CommentFixture::new(size)))
+        .collect();
+    let mut group = c.benchmark_group("worktreeinclude_root_only_comment_count");
+    for (comments, fixture) in &fixtures {
+        group.bench_with_input(
+            BenchmarkId::from_parameter(comments),
+            fixture,
+            |b, fixture| {
+                b.iter(|| {
+                    black_box(waft::worktreeinclude::evaluate_root_only(
+                        black_box(&fixture.root),
+                        black_box("file_00001.env"),
+                        false,
+                        false,
+                        SymlinkPolicy::Follow,
+                    ))
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
 fn bench_worktreeinclude_depth(c: &mut Criterion) {
     let positive_fixtures: Vec<_> = DEPTH_SIZES
         .iter()
@@ -575,6 +667,11 @@ fn bench_validation(c: &mut Criterion) {
         .copied()
         .map(|patterns| (patterns, ValidationFixture::shadowed_negations(patterns)))
         .collect();
+    let long_prefix_fixtures: Vec<_> = VALIDATION_SIZES
+        .iter()
+        .copied()
+        .map(|patterns| (patterns, ValidationFixture::long_common_prefix(patterns)))
+        .collect();
     let git = NoConfigGit;
 
     let mut unique = c.benchmark_group("validate_unique_rule_count");
@@ -614,6 +711,102 @@ fn bench_validation(c: &mut Criterion) {
         );
     }
     shadowed.finish();
+
+    let negation_fixtures: Vec<_> = NEGATION_SIZES
+        .iter()
+        .copied()
+        .map(|lines| {
+            (
+                lines,
+                ValidationFixture::negations_without_dir_exclusions(lines),
+            )
+        })
+        .collect();
+    let mut negations = c.benchmark_group("validate_negations_without_dir_exclusions");
+    for (lines, fixture) in &negation_fixtures {
+        negations.throughput(Throughput::Elements(*lines as u64));
+        negations.bench_with_input(BenchmarkId::from_parameter(lines), fixture, |b, fixture| {
+            b.iter(|| {
+                black_box(waft::validate::validate(
+                    black_box(&fixture.ctx),
+                    &git,
+                    SymlinkPolicy::Follow,
+                ))
+            });
+        });
+    }
+    negations.finish();
+
+    let repeated_fixtures: Vec<_> = REPEATED_PATTERN_SIZES
+        .iter()
+        .copied()
+        .map(|lines| (lines, ValidationFixture::two_repeated_patterns(lines)))
+        .collect();
+    let mut repeated = c.benchmark_group("validate_two_repeated_patterns_line_count");
+    for (lines, fixture) in &repeated_fixtures {
+        repeated.throughput(Throughput::Elements(*lines as u64));
+        repeated.bench_with_input(BenchmarkId::from_parameter(lines), fixture, |b, fixture| {
+            b.iter(|| {
+                black_box(waft::validate::validate(
+                    black_box(&fixture.ctx),
+                    &git,
+                    SymlinkPolicy::Follow,
+                ))
+            });
+        });
+    }
+    repeated.finish();
+    let mut long_prefix = c.benchmark_group("validate_long_common_prefix_rule_count");
+    for (patterns, fixture) in &long_prefix_fixtures {
+        long_prefix.throughput(Throughput::Elements(*patterns as u64));
+        long_prefix.bench_with_input(
+            BenchmarkId::from_parameter(patterns),
+            fixture,
+            |b, fixture| {
+                b.iter(|| {
+                    black_box(waft::validate::validate(
+                        black_box(&fixture.ctx),
+                        &git,
+                        SymlinkPolicy::Follow,
+                    ))
+                });
+            },
+        );
+    }
+    long_prefix.finish();
+}
+
+/// Duplicate detection in the verified linter as the prefix every distinct
+/// pattern shares grows, at a fixed pattern count. Each comparison walks the
+/// shared prefix, so this isolates the cost of pattern equality (issue #69).
+fn bench_lint_common_prefix_length(c: &mut Criterion) {
+    let fixtures: Vec<(usize, Vec<Vec<u8>>)> = LINT_PREFIX_LENGTHS
+        .iter()
+        .copied()
+        .map(|prefix_len| {
+            let prefix = "p/".repeat(prefix_len / 2);
+            let lines = (0..LINT_PREFIX_PATTERNS)
+                .map(|i| format!("{prefix}file_{i:08}.tmp").into_bytes())
+                .collect();
+            (prefix_len, lines)
+        })
+        .collect();
+
+    let mut group = c.benchmark_group("lint_common_prefix_length");
+    for (prefix_len, lines) in &fixtures {
+        let line_refs: Vec<&[u8]> = lines.iter().map(Vec::as_slice).collect();
+        group.throughput(Throughput::Bytes(
+            lines.iter().map(|line| line.len() as u64).sum(),
+        ));
+        group.bench_with_input(
+            BenchmarkId::from_parameter(prefix_len),
+            &line_refs,
+            |b, line_refs| {
+                b.iter(|| black_box(waft_verified::lint::lint_lines(black_box(line_refs))));
+            },
+        );
+    }
+    group.finish();
 }
 
 fn bench_planner(c: &mut Criterion) {
@@ -724,15 +917,193 @@ fn bench_checked_manifest_execution(c: &mut Criterion) {
     group.finish();
 }
 
+/// In-memory worktree family for context resolution: `list_worktrees`
+/// returns every record, `show_toplevel` echoes its input and the checkout
+/// does not fold case. Nothing else is called.
+struct WorktreeFamilyGit {
+    worktrees: Vec<WorktreeRecord>,
+}
+
+impl WorktreeFamilyGit {
+    fn new(count: usize) -> Self {
+        let worktrees = (0..count)
+            .map(|i| WorktreeRecord {
+                path: PathBuf::from(format!("/home/agent/projects/worktrees/task-{i:05}")),
+                is_main: i == 0,
+                is_bare: false,
+            })
+            .collect();
+        Self { worktrees }
+    }
+}
+
+impl GitBackend for WorktreeFamilyGit {
+    fn show_toplevel(&self, path: &Path) -> WaftResult<PathBuf> {
+        Ok(path.to_path_buf())
+    }
+
+    fn list_worktrees(&self, _source_root: &Path) -> WaftResult<Vec<WorktreeRecord>> {
+        Ok(self.worktrees.clone())
+    }
+
+    fn tracked_paths(
+        &self,
+        _source_root: &Path,
+        _paths: &[RepoRelPath],
+    ) -> WaftResult<HashSet<RepoRelPath>> {
+        unreachable!("context benchmark only resolves roots")
+    }
+
+    fn gitlinks(&self, _source_root: &Path) -> WaftResult<HashSet<String>> {
+        unreachable!("context benchmark only resolves roots")
+    }
+
+    fn check_ignore(
+        &self,
+        _source_root: &Path,
+        _paths: &[RepoRelPath],
+    ) -> WaftResult<Vec<IgnoreCheckRecord>> {
+        unreachable!("context benchmark only resolves roots")
+    }
+
+    fn list_worktreeinclude_candidates(
+        &self,
+        _source_root: &Path,
+        _semantics: WorktreeincludeSemantics,
+        _symlink_policy: SymlinkPolicy,
+    ) -> WaftResult<Vec<RepoRelPath>> {
+        unreachable!("context benchmark only resolves roots")
+    }
+
+    fn list_ignored_untracked(&self, _source_root: &Path) -> WaftResult<Vec<RepoRelPath>> {
+        unreachable!("context benchmark only resolves roots")
+    }
+
+    fn worktreeinclude_exists_anywhere(
+        &self,
+        _source_root: &Path,
+        _symlink_policy: SymlinkPolicy,
+    ) -> WaftResult<bool> {
+        unreachable!("context benchmark only resolves roots")
+    }
+
+    fn read_bool_config(&self, _source_root: &Path, _key: &str) -> WaftResult<bool> {
+        Ok(false)
+    }
+
+    fn read_config(&self, _source_root: &Path, _key: &str) -> WaftResult<Option<String>> {
+        Ok(None)
+    }
+}
+
+/// Context resolution as the worktree family grows: copy from the first
+/// (main) record into the last. Every record is interned once, so this
+/// exposes any per-record cost that grows with the family (issue #71).
+fn bench_context_resolution(c: &mut Criterion) {
+    let mut group = c.benchmark_group("context/worktree_count");
+    for &count in WORKTREE_SIZES {
+        let git = WorktreeFamilyGit::new(count);
+        let source = git.worktrees[0].path.clone();
+        let dest = git.worktrees[count - 1].path.clone();
+        group.throughput(Throughput::Elements(count as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(count), &count, |b, _| {
+            b.iter(|| {
+                let ctx = resolve_context(
+                    black_box(&git),
+                    Some(source.as_path()),
+                    Some(dest.as_path()),
+                    None,
+                    CommandKind::Copy,
+                )
+                .unwrap();
+                assert_eq!(ctx.dest_root.as_deref(), Some(dest.as_path()));
+                black_box(ctx)
+            });
+        });
+    }
+    group.finish();
+}
+
+/// A 512-byte relative directory made of four valid 127-byte names, so
+/// neighbouring paths under it share at least 512 bytes.
+fn long_prefix_dir() -> String {
+    (0..4u8)
+        .map(|d| char::from(b'a' + d).to_string().repeat(127))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+struct LongPrefixTreeFixture {
+    _tmp: TempDir,
+    root: PathBuf,
+    eligible: Vec<RepoRelPath>,
+}
+
+impl LongPrefixTreeFixture {
+    fn new(files: usize) -> Self {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let dir = long_prefix_dir();
+        fs::create_dir_all(root.join(&dir)).unwrap();
+        let mut eligible = Vec::with_capacity(files);
+        for i in 0..files {
+            let rel = format!("{dir}/file-{i:08}.env");
+            fs::write(root.join(&rel), "").unwrap();
+            eligible.push(repo_rel(&root, &rel));
+        }
+        Self {
+            _tmp: tmp,
+            root,
+            eligible,
+        }
+    }
+}
+
+/// Complete grouping over real files under a 512-byte prefix, where the
+/// whole directory is promoted and every eligible path is covered, so the
+/// covered and eligible sets are the same size. Linear scaling here means
+/// the remaining-file subtraction merges the sets rather than searching one
+/// per element of the other.
+fn bench_grouping_long_prefix_tree(c: &mut Criterion) {
+    let fixtures: Vec<(usize, LongPrefixTreeFixture)> = LONG_PREFIX_TREE_SIZES
+        .iter()
+        .map(|&files| (files, LongPrefixTreeFixture::new(files)))
+        .collect();
+    let mut group = c.benchmark_group("eligibility_groups_long_prefix_tree");
+    for (files, fixture) in &fixtures {
+        group.throughput(Throughput::Elements(*files as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(files), fixture, |b, fixture| {
+            b.iter_batched(
+                || fixture.eligible.clone(),
+                |eligible| {
+                    waft::eligibility_groups::compute(
+                        black_box(&fixture.root),
+                        black_box(eligible),
+                        black_box(&HashSet::new()),
+                        black_box(false),
+                    )
+                    .unwrap()
+                },
+                BatchSize::LargeInput,
+            );
+        });
+    }
+    group.finish();
+}
+
 criterion_group! {
     name = benches;
     config = criterion_config();
     targets =
         bench_worktreeinclude_rule_count,
+        bench_worktreeinclude_comment_count,
         bench_worktreeinclude_depth,
         bench_candidate_enumeration,
         bench_validation,
+        bench_lint_common_prefix_length,
         bench_planner,
-        bench_checked_manifest_execution
+        bench_checked_manifest_execution,
+        bench_context_resolution,
+        bench_grouping_long_prefix_tree
 }
 criterion_main!(benches);
