@@ -4,7 +4,7 @@
 //! # What it decides
 //!
 //! [`EnvKey::classify`] decides whether an environment variable is one of
-//! the eight policy variables (production `layer_from_env_iter` matches the
+//! the eight policy variables (production `layer_from_env_os_iter` matches the
 //! result exhaustively and sets the corresponding layer field; enum values
 //! go through the shared [`super::vocab`] parsers, so TOML and the
 //! environment accept the same spellings). [`parse_env_bool`] decides the
@@ -41,10 +41,11 @@
 //! of the Unicode property `str::trim` uses) and its `Chars`, `Vec` and
 //! `String::push` specifications, and `char::to_ascii_lowercase`. The error
 //! message for an invalid boolean is built in production from
-//! `str::trim` and `str::to_ascii_lowercase` of the value; the loop over
-//! `std::env::vars()`
-//! (which panics on a non-UTF-8 variable anywhere in the environment) and its
-//! last-occurrence-wins and first-error order stay in production.
+//! `str::trim` and `str::to_ascii_lowercase` of the value. The loop over
+//! `std::env::vars_os()` stays in production: it skips names outside the
+//! `WAFT_` prefix (which keeps every key here, by `theorem_env_key_table`),
+//! rejects a `WAFT_*` name or value that is not valid Unicode, and keeps its
+//! last-occurrence-wins and first-error order.
 
 #[allow(unused_imports)]
 use vstd::prelude::*;

@@ -24,6 +24,7 @@
 //! and performs the I/O and error formatting around them.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
@@ -663,9 +664,16 @@ fn unknown_value_message(field: raw::RawField, value: &str) -> String {
 #[allow(dead_code)]
 const ENV_SOURCE: &str = "environment";
 
+/// Prefix of the environment variables waft reads (case-sensitive).
+const ENV_PREFIX: &str = "WAFT_";
+
 /// Build a [`ConfigLayer`] from `WAFT_*` environment variables.
+///
+/// Reads the environment with [`std::env::vars_os`], which unlike
+/// [`std::env::vars`] does not panic on a variable that is not valid
+/// Unicode; see [`layer_from_env_os_iter`].
 pub fn layer_from_env() -> Result<ConfigLayer> {
-    layer_from_env_iter(std::env::vars())
+    layer_from_env_os_iter(std::env::vars_os())
 }
 
 /// Variant that reads from an explicit iterator of `(key, value)` pairs;
@@ -674,9 +682,27 @@ pub fn layer_from_env_iter<I>(vars: I) -> Result<ConfigLayer>
 where
     I: IntoIterator<Item = (String, String)>,
 {
+    layer_from_env_os_iter(vars.into_iter().map(|(k, v)| (k.into(), v.into())))
+}
+
+/// Variant over `(key, value)` pairs as the operating system stores them.
+///
+/// A variable whose name does not start with `WAFT_` is skipped before
+/// anything is decoded, so variables that have nothing to do with waft are
+/// ignored whatever their encoding. A `WAFT_*` variable whose name or value
+/// is not valid Unicode is a configuration error, like an unparsable value,
+/// whether or not waft recognizes the name. The last occurrence of a
+/// variable wins, and the first error stops the scan.
+pub fn layer_from_env_os_iter<I>(vars: I) -> Result<ConfigLayer>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
     let mut layer = ConfigLayer::default();
 
     for (k, v) in vars {
+        let Some((k, v)) = decode_waft_var(k, v)? else {
+            continue;
+        };
         // The verified key table recognizes exactly the eight names below
         // (case-sensitive); every other variable is ignored.
         let Some(key) = env_layer::EnvKey::classify(&k) else {
@@ -717,6 +743,25 @@ where
     }
 
     Ok(layer)
+}
+
+/// Decode an environment variable in the `WAFT_` namespace.
+///
+/// Returns `Ok(None)`, without decoding, for a name outside the namespace.
+/// The verified key table's names all start with `WAFT_`
+/// (`env_layer::theorem_env_key_table`), so this never skips a policy
+/// variable.
+fn decode_waft_var(key: OsString, value: OsString) -> Result<Option<(String, String)>> {
+    if !key.as_encoded_bytes().starts_with(ENV_PREFIX.as_bytes()) {
+        return Ok(None);
+    }
+    let key = key.into_string().map_err(|key| Error::Config {
+        message: format!("{ENV_SOURCE} ({key:?}): variable name is not valid Unicode"),
+    })?;
+    let value = value.into_string().map_err(|value| Error::Config {
+        message: format!("{ENV_SOURCE} ({key}): value {value:?} is not valid Unicode"),
+    })?;
+    Ok(Some((key, value)))
 }
 
 /// Read a boolean environment value. The verified kernel decides on the
@@ -1410,6 +1455,11 @@ profile = "rainbow"
         ] {
             let key = env_layer::EnvKey::classify(name).expect(name);
             assert_eq!(key.as_str(), name);
+            // The prefix filter in front of the key table keeps every name.
+            assert_eq!(
+                decode_waft_var(name.into(), "v".into()).unwrap(),
+                Some((name.to_string(), "v".to_string()))
+            );
         }
         for name in ["waft_compat_profile", "WAFT_COMPAT_PROFILE_", "WAFT_", ""] {
             assert_eq!(env_layer::EnvKey::classify(name), None, "{name:?}");

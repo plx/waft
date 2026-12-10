@@ -337,7 +337,8 @@ repository, and which target a `.git` file names.
   value of a set, Unicode, non-empty variable, else the default location, and
   calls the reader exactly once when neither flag decides, never otherwise.
   The kernel mirrors the existing behavior, including the default location
-  for a non-Unicode value. `policy_env_layer_applies` is `!isolated`;
+  for a non-Unicode value, which the environment layer then rejects
+  (configuration section). `policy_env_layer_applies` is `!isolated`;
   `cli_replace_extra_excludes` is `Some(true)` with the flag and `None`
   without it, never `Some(false)`. *Postconditions, the read count over the
   reader's ghost log.* When a flag decides, the variable's value cannot
@@ -403,8 +404,10 @@ repository, and which target a `.git` file names.
   against the `-C` directory), and calling `user_config_path` only for
   `DefaultLocation`: glue; no theorem links `cli_policy` to
   `policy::user_source`. The read count covers `ProcessConfigPath` only; when
-  not isolated, `layer_from_env` also enumerates the whole environment, and
-  its key table ignores `WAFT_CONFIG_PATH` (configuration section).
+  not isolated, `layer_from_env` also enumerates the whole environment: it
+  rejects a non-Unicode `WAFT_CONFIG_PATH` as it does any non-Unicode `WAFT_*`
+  variable, and its key table otherwise ignores the name (configuration
+  section).
   `dispatch` defaults to `copy` by its own match, which agrees with
   `command_kind` by inspection; the `subcommands::run_*` library entry points
   pass a fixed `CommandKind` instead.
@@ -438,7 +441,7 @@ the one `From` conversion in `src/config.rs`.
   `ResolvedPolicy::{from_layers, default}`, which only tests call;
   `merge::selects_without_rule_file` in `CompatProfile`'s method of that name.
 - `raw::layer_from_raw` in `parse_toml`; `env_layer::{EnvKey::classify,
-  parse_env_bool, parse_exclude_list}` in `layer_from_env_iter` (the boolean
+  parse_env_bool, parse_exclude_list}` in `layer_from_env_os_iter` (the boolean
   through the wrapper `parse_env_bool`); `user_source::select_config_home` in
   `user_config_path`; `discovery::walk_toward_invocation` in
   `discover_project_configs_in_repo`. `context::cli_policy` (context area)
@@ -528,10 +531,15 @@ the one `From` conversion in `src/config.rs`.
   copy of the replaced merge.
 
 **Still unverified here**
-- The loop over `std::env::vars()` (last occurrence wins, first error returns,
+- The loop over `std::env::vars_os()` (skipping names outside the `WAFT_`
+  prefix, decoding the rest, last occurrence wins, first error returns,
   field assignment): a kernel consuming entries one at a time could take it
   with more work; collecting them first would change the order of reads and
-  errors, so it stays glue. The legacy `discover_project_configs`, called
+  errors, so it stays glue. The prefix filter cannot skip a policy variable:
+  `theorem_env_key_table` proves each name starts with `WAFT_`, and a unit
+  test passes every name through the filter. Decoding is `OsStr` glue: a
+  `WAFT_*` name or value that is not valid Unicode is a configuration error,
+  and other variables are never decoded. The legacy `discover_project_configs`, called
   only by tests, could use the discovery oracle pattern.
 - TOML deserialization and clap's flag parsing: outside Verus's reach here.
 - File loading, discovery's path work (`strip_prefix`, the root always

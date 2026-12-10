@@ -40,10 +40,11 @@
 //!   `WAFT_CONFIG_PATH` is used; unset, empty *and non-Unicode* values all
 //!   select the default location. The non-Unicode case is kept from the
 //!   former code. It is not a silent fallback end to end: such a run is not
-//!   isolated, so it goes on to read the `WAFT_*` policy layer with
-//!   `std::env::vars()`, which panics on any non-Unicode variable (a
-//!   pre-existing bug outside this kernel), unless an earlier error stops it
-//!   first, for example a parse error in the default configuration file.
+//!   isolated, so it goes on to read the `WAFT_*` policy layer, which
+//!   rejects a non-Unicode `WAFT_*` variable, this one included, with a
+//!   configuration error (outside this kernel), unless an earlier error
+//!   stops it first, for example a parse error in the default configuration
+//!   file.
 //! - [`policy_env_layer_applies`]: the `WAFT_*` policy layer applies
 //!   exactly when not isolated.
 //! - [`cli_replace_extra_excludes`] never yields `Some(false)`: the CLI layer

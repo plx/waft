@@ -401,6 +401,75 @@ fn empty_extra_exclude_env_yields_empty_list() {
     assert!(layer.extra_excludes.is_empty());
 }
 
+// --- Environment encoding (Unix: names and values are arbitrary bytes) ---
+
+#[cfg(unix)]
+use waft::config::layer_from_env_os_iter;
+
+#[cfg(unix)]
+fn os(bytes: &[u8]) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(bytes).to_os_string()
+}
+
+#[cfg(unix)]
+#[test]
+fn env_layer_ignores_unrelated_non_unicode_variables() {
+    let env = vec![
+        (os(b"JUNK"), os(b"\xff")),
+        (os(b"JU\xffNK"), os(b"x")),
+        (os(b"WAFT_COMPAT_PROFILE"), os(b"wt")),
+        // Case-sensitive like the key match: not in the `WAFT_` namespace.
+        (os(b"waft_\xff"), os(b"\xff")),
+    ];
+    let layer = layer_from_env_os_iter(env).unwrap();
+    assert_eq!(layer.profile, Some(CompatProfile::Wt));
+}
+
+#[cfg(unix)]
+#[test]
+fn env_layer_rejects_non_unicode_waft_value() {
+    let env = vec![(os(b"WAFT_COMPAT_PROFILE"), os(b"w\xfft"))];
+    let err = layer_from_env_os_iter(env).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        r#"config: environment (WAFT_COMPAT_PROFILE): value "w\xFFt" is not valid Unicode"#
+    );
+
+    // Names the layer does not interpret are still checked: a non-Unicode
+    // `WAFT_CONFIG_PATH` is reported, not silently replaced by the default.
+    let env = vec![(os(b"WAFT_CONFIG_PATH"), os(b"\xff"))];
+    let err = layer_from_env_os_iter(env).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        r#"config: environment (WAFT_CONFIG_PATH): value "\xFF" is not valid Unicode"#
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn env_layer_rejects_non_unicode_waft_name() {
+    let env = vec![(os(b"WAFT_\xff"), os(b"1"))];
+    let err = layer_from_env_os_iter(env).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        r#"config: environment ("WAFT_\xFF"): variable name is not valid Unicode"#
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn env_layer_reports_the_first_error_in_environment_order() {
+    let bad_value = (os(b"WAFT_COMPAT_PROFILE"), os(b"bogus"));
+    let bad_encoding = (os(b"WAFT_COPY_STRATEGY"), os(b"\xff"));
+
+    let err = layer_from_env_os_iter(vec![bad_value.clone(), bad_encoding.clone()]).unwrap_err();
+    assert!(err.to_string().contains("\"bogus\""), "{err}");
+
+    let err = layer_from_env_os_iter(vec![bad_encoding, bad_value]).unwrap_err();
+    assert!(err.to_string().contains("not valid Unicode"), "{err}");
+}
+
 // --- Preset expansion smoke tests (full coverage in config_resolution_unit) ---
 
 #[test]
