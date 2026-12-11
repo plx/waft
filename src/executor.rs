@@ -655,7 +655,7 @@ mod interrupt_cleanup {
     fn install_handlers() {
         HANDLERS_INSTALLED.call_once(|| unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = handle_interrupt as usize;
+            action.sa_sigaction = handle_interrupt as *const () as usize;
             action.sa_flags = libc::SA_RESTART;
             libc::sigemptyset(&mut action.sa_mask);
             // Neither termination handler may interrupt the other's cleanup.
@@ -1491,14 +1491,14 @@ mod tests {
 
         unsafe {
             let mut waft_handler: libc::sigaction = std::mem::zeroed();
-            waft_handler.sa_sigaction = never_called as usize;
+            waft_handler.sa_sigaction = never_called as *const () as usize;
             libc::sigemptyset(&mut waft_handler.sa_mask);
 
             // A recognizable value in the previous-disposition storage. It is
             // never installed as a disposition; it is only there so the test
             // can tell "waft recorded what it replaced" from "waft wrote
             // nothing because it replaced nothing".
-            let sentinel = never_installed as libc::sighandler_t;
+            let sentinel = never_installed as *const () as libc::sighandler_t;
             let mut previous: std::mem::MaybeUninit<libc::sigaction> =
                 std::mem::MaybeUninit::uninit();
             let mut sentinel_action: libc::sigaction = std::mem::zeroed();
@@ -1532,7 +1532,10 @@ mod tests {
             // The ordinary path: whatever was there is recorded first and
             // waft's handler installed second, so a delivery the instant the
             // handler goes live already finds what to put back.
-            set(libc::SIGUSR2, inherited_handler as libc::sighandler_t);
+            set(
+                libc::SIGUSR2,
+                inherited_handler as *const () as libc::sighandler_t,
+            );
             let installed = interrupt_cleanup::install_unless_ignored(
                 libc::SIGUSR2,
                 &waft_handler,
@@ -1540,14 +1543,17 @@ mod tests {
                 &ready,
             );
             assert!(installed, "a handled disposition is waft's to replace");
-            assert_eq!(disposition(libc::SIGUSR2), never_called as usize);
+            assert_eq!(
+                disposition(libc::SIGUSR2),
+                never_called as *const () as usize
+            );
             assert!(
                 ready.load(std::sync::atomic::Ordering::SeqCst),
                 "the recorded disposition must be readable as soon as the handler is live"
             );
             assert_eq!(
                 previous.assume_init().sa_sigaction,
-                inherited_handler as libc::sighandler_t,
+                inherited_handler as *const () as libc::sighandler_t,
                 "the disposition waft replaced is the one it must restore"
             );
 
@@ -1559,7 +1565,10 @@ mod tests {
                 &ready,
             );
             assert!(installed, "a default disposition is waft's to handle");
-            assert_eq!(disposition(libc::SIGUSR2), never_called as usize);
+            assert_eq!(
+                disposition(libc::SIGUSR2),
+                never_called as *const () as usize
+            );
             assert_eq!(previous.assume_init().sa_sigaction, libc::SIG_DFL);
 
             set(libc::SIGUSR2, libc::SIG_DFL);
@@ -1717,7 +1726,7 @@ mod tests {
             SIGUSR2_DELIVERIES.store(0, std::sync::atomic::Ordering::SeqCst);
             unsafe {
                 let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = count as usize;
+                action.sa_sigaction = count as *const () as usize;
                 libc::sigemptyset(&mut action.sa_mask);
                 let mut previous: std::mem::MaybeUninit<libc::sigaction> =
                     std::mem::MaybeUninit::uninit();

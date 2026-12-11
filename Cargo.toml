@@ -2,7 +2,7 @@
 name = "waft"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.95"
 description = "Copy .worktreeinclude-selected ignored files between Git worktrees"
 license = "MIT"
 repository = "https://github.com/plx/waft"
@@ -43,7 +43,7 @@ members = [".", "verified"]
 [dependencies]
 waft-verified = { path = "verified", version = "=0.1.0" }
 clap = { version = "4", features = ["derive"] }
-gix = { version = "0.89", default-features = false, features = ["excludes", "index", "sha1"] }
+gix = { version = "0.91", default-features = false, features = ["excludes", "index", "sha1"] }
 ignore = "0.4"
 reflink-copy = "0.1"
 serde = { version = "1", features = ["derive"] }

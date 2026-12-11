@@ -65,7 +65,7 @@ interrupt during lock release could remove the next Git writer's lock.
   behavior; a passing Windows job does not establish Unix safety guarantees or
   Windows release-binary availability.
 
-Fresh local checks use Rust 1.90 on macOS arm64. Cross-platform results must be
+Fresh local checks use Rust 1.95 on macOS arm64. Cross-platform results must be
 read from CI for the exact reviewed commit; a skipped matrix is not a platform
 pass. Optional external-agent compatibility tests and physical network/removable
 filesystem tests are not part of this evidence.

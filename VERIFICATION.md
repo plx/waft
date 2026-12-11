@@ -27,7 +27,7 @@ on the answer. Verus checks each kernel's executable code against its
 specification. An ordinary `cargo build` erases specifications and proofs, so
 the production binary is built from exactly the executable source Verus
 checked. Only `use` imports of specification items differ between the two
-builds. The production compiler is Rust 1.90, while Verus reads the code with
+builds. The production compiler is Rust 1.95, while Verus reads the code with
 its own Rust 1.100.0 front end.
 
 Terms used throughout:
@@ -113,7 +113,7 @@ runs the script in the `formal verification (Verus)` job, which `core checks`
 requires.
 
 The production build does not need Verus: `waft-verified` compiles with the
-repository's Rust 1.90 toolchain and the `vstd` crate from crates.io.
+repository's Rust 1.95 toolchain and the `vstd` crate from crates.io.
 `cargo verus verify` compiles that same `vstd` crate with Verus. Its version is
 pinned to the one the Verus release expects, so Dependabot ignores it. Update
 the script's version, checksum and toolchain together with `vstd` in
@@ -241,7 +241,9 @@ path's `\\?\` prefix is removed.
 **Assumed, not proved**
 - `kernel_component` and `kernel_prefix` copy each payload's encoded bytes and
   mirror the parsed `std::path::Prefix`, so kernel view equality is
-  `Component` equality: from reading the Rust 1.90 sources, with pairwise
+  `Component` equality: from reading the Rust 1.90 sources, rechecked against
+  1.95 (whose `Components` iterator reorders its states and skips prefix
+  parsing where paths have none, without changing its output), with pairwise
   unit tests.
 - Production collects the kept components into a `PathBuf` and passes its
   re-parsed components to `classify_containment`. On Unix that round trip is
@@ -1822,7 +1824,7 @@ unproved step of its own. The guarantees above still rest on the following.
 
 - Verus and the Z3 solver are sound, and Verus's model of Rust matches the
   compiler. Verus reads the code with its own Rust 1.100.0 front
-  end; production compiles the same source with Rust 1.90.
+  end; production compiles the same source with Rust 1.95.
 - `vstd`'s specifications of the standard library the kernels use are right,
   among them:
   - `Vec`, slice indexing, sub-slicing and equality;

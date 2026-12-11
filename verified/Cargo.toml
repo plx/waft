@@ -2,7 +2,7 @@
 name = "waft-verified"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.95"
 description = "Verus-verified decision kernels used by waft"
 license = "MIT"
 repository = "https://github.com/plx/waft"

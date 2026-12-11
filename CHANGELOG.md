@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Upgrade `gix` from 0.89 to 0.91, which replaces `faster-hex` 0.10 with 2.1
+  and so drops `heapless` 0.8.0 and its nine unsound advisories
+  (RUSTSEC-2026-0574 to RUSTSEC-2026-0582) from the dependency tree. The
+  temporary `cargo audit` ignores for them are removed.
+- Update `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+  RUSTSEC-2026-0659) and `rustix` to 1.1.6 (RUSTSEC-2026-0486), and replace
+  the yanked `serde` 1.0.229 and `pin-project-lite` 0.2.17 with 1.0.230 and
+  0.2.19.
 - Stop negated extra excludes from re-including paths the built-in exclusion
   set guards. The built-in set and the extras shared one matcher in which a
   path's own `!pattern` was consulted before its excluded parent directory, so
@@ -26,6 +34,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Raise the minimum supported Rust version from 1.90 to 1.95, which `gix`
+  0.91 requires. The pinned toolchain and CI move to Rust 1.95.0.
 - Extra excludes follow Git's exclude semantics. A negated extra overrides
   earlier extras matching the same file or directory, but no longer
   re-includes a path below an excluded directory: `logs/` followed by
