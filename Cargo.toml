@@ -52,7 +52,7 @@ thiserror = "2"
 toml = "1.1"
 unicode-casefold = "0.2"
 unicode-normalization = "0.1"
-walkdir = "2"
+walkdir = "3"
 
 [target.'cfg(unix)'.dependencies]
 getrandom = "0.4"
