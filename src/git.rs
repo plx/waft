@@ -3299,11 +3299,9 @@ mod kernel_parity_tests {
     #[test]
     fn index_stamps_distinguish_every_fingerprint_component() {
         use std::time::{Duration, UNIX_EPOCH};
-        // Windows keeps `SystemTime` in 100 ns ticks and drops anything finer,
-        // so every sub-second offset here is a whole number of ticks: the
-        // smallest step the platform can represent, and still one the stamp
-        // must tell apart.
-        let tick = Duration::from_nanos(100);
+        // Windows `SystemTime` counts 100 ns ticks, so every time and offset
+        // here is a whole number of ticks; a 1 ns step rounds away there.
+        const TICK: Duration = Duration::from_nanos(100);
         let id = Some(FileId { dev: 1, ino: 2 });
         let base = UNIX_EPOCH + Duration::new(1_700_000_000, 500);
         let stamp = index_stamp(id, 10, Some(base));
@@ -3314,7 +3312,7 @@ mod kernel_parity_tests {
             index_stamp(Some(FileId { dev: 1, ino: 3 }), 10, Some(base)),
             index_stamp(id, 11, Some(base)),
             index_stamp(id, 10, None),
-            index_stamp(id, 10, Some(base + tick)),
+            index_stamp(id, 10, Some(base + TICK)),
             index_stamp(id, 10, Some(UNIX_EPOCH)),
         ] {
             assert_ne!(stamp, other);
